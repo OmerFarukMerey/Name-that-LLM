@@ -50,6 +50,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import numpy as np
+
 import build_lv694 as L
 from build_graft import patched_stage
 from build_l681 import text
@@ -605,10 +607,59 @@ def build():
         write(name, cut_fork(fable, name, base, cut), meta(name, json.loads(FABLE_META.read_text(encoding="utf-8")), True))
     write("ntl-lv704-l256-r05", routing_fork(cut_fork(fable, "ntl-lv704-l256-r05", base, 256), 0.5),
           meta("ntl-lv704-l256-r05", json.loads(FABLE_META.read_text(encoding="utf-8")), True))
+    # sanpier's public 0.709 = the soft 0.702 + his 320-token refit, whose entropy_ref (2.37 vs 0.569) makes the blend
+    # ~6x stronger (exp062). Our 320-token head with his entropy_ref, and the mean of the two heads (two GLM train runs).
+    ours = json.loads((L.HEADS / "his_L320.json").read_text(encoding="utf-8"))
+    san = json.loads((L.HEADS / "sanpier_L320.json").read_text(encoding="utf-8"))
+    h = san["entropy_ref"]
+    src = "Name-that-LLM build_ntl40.py: mean of our exp060 L320 refit and sanpier's L320 refit, sanpier's entropy_ref"
+    ens = mean_head([ours, san], entropy_ref=h, source=src)
+    ours_h = dict(ours, entropy_ref=h, source=ours["source"] + "; entropy_ref = sanpier's (exp062)")
+    sbase = f"lightningv08's public [0.702 | Soft Typography + GLM + Qwen3.8-27B LoRA]({SOFT_URL}) (pulled 2026-11-18)"
+    what_e = ("the mean of our 320-token refit of estopadilla's recipe (exp060) and sanpier's (his public 0.709), with "
+              f"sanpier's entropy_ref {h:.3f} (a ~6x stronger blend than estopadilla's 0.569, exp062)")
+    what_s = f"our 320-token refit of estopadilla's recipe (exp060) with sanpier's entropy_ref {h:.3f} (exp062)"
+    for name, nb_, base_, model, what, up in (
+            ("ntl-s702-l320e", soft, sbase, ens, what_e, SOFT_META),
+            ("ntl-s702-l320s", soft, sbase, ours_h, what_s, SOFT_META),
+            ("ntl-s702-l320e-w05", soft, sbase, dict(ens, W=0.5), what_e + ", at W 0.5 (~3x)", SOFT_META),
+            ("ntl-lv704-l320e", fable, base, ens, what_e, FABLE_META),
+            ("ntl-s702-l320e-w03", soft, sbase, dict(ens, W=0.3), what_e + ", at W 0.3 (~2x)", SOFT_META),
+            ("ntl-s702-l320e-w15", soft, sbase, dict(ens, W=1.5), what_e + ", at W 1.5 (~10x)", SOFT_META)):
+        write(name, head_fork(nb_, name, base_, model, what), meta(name, json.loads(up.read_text(encoding="utf-8")), True))
+    # exp063: under the stronger blend a wider cover pays (15% -> 18%: +0.004-0.005 out of fold; flat at 1x, as the LB)
+    for name, model, what in (("ntl-s702-l320e-c20", ens, what_e),
+                              ("ntl-s702-l320e-w05-c20", dict(ens, W=0.5), what_e + ", at W 0.5 (~3x)"),
+                              ("ntl-s702-l320e-w03-c20", dict(ens, W=0.3), what_e + ", at W 0.3 (~2x)"),
+                              # #125 (mean head) 0.708 vs #126 (our head) 0.709: c20 on #126's head too
+                              ("ntl-s702-l320s-c20", ours_h, what_s),
+                              ("ntl-s702-l320s-w05-c20", dict(ours_h, W=0.5), what_s + ", at W 0.5 (~3x)")):
+        write(name, head_fork(soft, name, sbase, model, what, cover=0.20),
+              meta(name, json.loads(SOFT_META.read_text(encoding="utf-8")), True))
+    # #128 (the 0.704 + the mean head, ~6x) = 0.710, our best: the same with the wider cover
+    for name, model, what in (("ntl-lv704-l320e-c20", ens, what_e),
+                              ("ntl-lv704-l320e-w05-c20", dict(ens, W=0.5), what_e + ", at W 0.5 (~3x)")):
+        write(name, head_fork(fable, name, base, model, what, cover=0.20),
+              meta(name, json.loads(FABLE_META.read_text(encoding="utf-8")), True))
+    # 11-22 candidates on the 0.710 line: our head alone (soft: 0.709 vs mean 0.708), ~10x (soft: 3x 0.707 < 6x 0.708)
+    for name, model, what, cover in (("ntl-lv704-l320s", ours_h, what_s, None),
+                                     ("ntl-lv704-l320s-c20", ours_h, what_s, 0.20),
+                                     ("ntl-lv704-l320e-w15", dict(ens, W=1.5), what_e + ", at W 1.5 (~10x)", None),
+                                     ("ntl-lv704-l320e-w15-c20", dict(ens, W=1.5), what_e + ", at W 1.5 (~10x)", 0.20)):
+        write(name, head_fork(fable, name, base, model, what, cover=cover),
+              meta(name, json.loads(FABLE_META.read_text(encoding="utf-8")), True))
     # the 0.704 with only the routing coefficient changed
     r05 = dict(fable, cells=[{"cell_type": "markdown", "metadata": {}, "source":
                               f"# ntl-lv704-r05\n\n{base}, every other code cell unchanged. Private."}] + fable["cells"])
     write("ntl-lv704-r05", routing_fork(r05, 0.5), meta("ntl-lv704-r05", json.loads(FABLE_META.read_text(encoding="utf-8")), True))
+    # estopadilla's public 0.716 (the 0.701 + a GLM stage under a user-turn prefix, member refit on it): its stage on our
+    # 0.710 line (the 0.704's routing / typography, 130k rows, cover cap 20%), his prefix member as is (W 1.5)
+    what_p = (f"estopadilla's 160-token prefix member from his public [0.716]({P716_URL}), unchanged (W 1.5, "
+              "entropy_ref 0.569)")
+    for name, fr in (("ntl-lv704-p160-c20", False), ("ntl-lv704-p160-c20-fr", True)):
+        nb_, m_ = prefix_fork(head_fork(fable, name, base, P716, what_p, cover=0.20),
+                              meta(name, json.loads(FABLE_META.read_text(encoding="utf-8")), True), fable_return=fr)
+        write(name, nb_, m_)
 
 
 GBM_STAGE = "%%writefile /kaggle/temp/v1/v1_stage.py\n"
@@ -683,6 +734,118 @@ def cut_fork(nb, name, base, cut):
             f"that cut; his reads 160) and may score up to 130,000 token rows (15% cover unchanged)")
     return dict(nb, cells=[{"cell_type": "markdown", "metadata": {}, "source":
                             f"# {name}\n\n{base}, every other code cell unchanged; {what}. Private."}] + cells)
+
+
+def mean_head(models, **kw):
+    """One ll_model.json whose logits are the mean of the models' logits (same features and classes): each model's
+    standardisation is folded into its coefficients, so v1_stage.py's member_logp computes the average exactly."""
+    a = models[0]
+    m0, s0 = np.asarray(a["mean"]), np.asarray(a["scale"])
+    coef, icpt = [], []
+    for m in models:
+        assert all(m[k] == a[k] for k in ("format", "features", "diff_features", "classes", "max_text_tokens"))
+        c, mi, si = np.asarray(m["coef"]), np.asarray(m["mean"]), np.asarray(m["scale"])
+        coef.append(c * (s0 / si))
+        icpt.append(np.asarray(m["intercept"]) + c @ ((m0 - mi) / si))
+    return dict(a, coef=np.mean(coef, 0).tolist(), intercept=np.mean(icpt, 0).tolist(), **kw)
+
+
+def head_fork(nb, name, base, model, what, cover=None):
+    """base's cells with the GLM stage's head = `model` (a 320-token head here) and the token budget at 130,000 rows;
+    with `cover`, the stage's cover cap (15%) raised to it, so the 130,000 rows bind first (exp063)."""
+    cells = [dict(c) for c in nb["cells"]]
+    his = json.loads((HERE.parent / "glmll" / "v1src" / "ll_model.json").read_text(encoding="utf-8"))
+    ll = [c for c in cells if c["cell_type"] == "code" and c["source"].startswith(GBM_LL)]
+    st = [i for i, c in enumerate(cells) if c["cell_type"] == "code" and c["source"].startswith(GBM_STAGE)]
+    assert len(ll) == 1 and len(st) == 1
+    assert json.loads(ll[0]["source"][len(GBM_LL):].rsplit("')", 1)[0]) == his, "the base's head is not estopadilla's"
+    assert model["format"] == his["format"] and model["features"] == his["features"]
+    ll[0]["source"] = f"# ours: {what}\nPath('/kaggle/temp/v1/ll_model.json').write_text({json.dumps(model)!r})\n"
+    a, b = WIDE[1]
+    src = cells[st[0]]["source"]
+    assert src.count(a) == 1, a
+    cut = model["max_text_tokens"]
+    src = src.replace(a, b.rstrip("\n") + f"  # ours: room for {cut}-token rows\n")
+    scope = "15% cover unchanged"
+    if cover:
+        a = WIDE[0][0]
+        assert src.count(a) == 1, a
+        src = src.replace(a, a.replace("default=0.15,", f"default={cover:g},").rstrip("\n")
+                          + "  # ours (exp063): the 130,000 rows bind first\n")
+        scope = f"cover cap {cover:.0%}, was 15%, so the token budget binds first: ~17% of 4,000 texts"
+    cells[st[0]] = dict(cells[st[0]], source=src)
+    return dict(nb, cells=[{"cell_type": "markdown", "metadata": {}, "source":
+                            f"# {name}\n\n{base}, every other code cell unchanged; the GLM stage's head is {what}, and the "
+                            f"stage may score up to 130,000 token rows ({scope}). Private."}] + cells)
+
+
+V716 = HERE.parent / "glmll" / "v1src716"   # estopadilla's public 0.716's V1 payload, unchanged (build_glmll.py)
+P716 = json.loads((V716 / "ll_model.json").read_text(encoding="utf-8"))
+P716_URL = "https://www.kaggle.com/code/estopadilla/0-716-robust-glm-5-3-likelihood-user-prefix"
+P716_KERNEL = "estopadilla/ntl-glm-prefix-ab"   # its ntl-segrun build, the one its prefix train features came from
+P716_BIN = "a9e071e1529b46f2c79b11a1c0466a83e897bfd01bd0d3fc28f3a859626f25b0"
+PREFIX_STAGE = (("    rows_i = np.minimum(frame.text.str.len().to_numpy() * tpc * 1.05, a.max_text_tokens) + 13\n",
+                 "    rows_i = np.minimum(frame.text.str.len().to_numpy() * tpc * 1.05, a.max_text_tokens) + model.get("
+                 "'prefix_rows', 13)  # ours: the 0.716's longer prefix\n"),
+                ("               '--state-dtype', 'auto', '--max-text-tokens', str(a.max_text_tokens), '--prefix', PREFIX]\n",
+                 "               '--state-dtype', 'auto', '--max-text-tokens', str(a.max_text_tokens), '--prefix',\n"
+                 "               model.get('prefix', PREFIX)]\n"
+                 "        if model.get('user_template'):  # ours: the 0.716's per-text user turn (run_pipeline.py S14)\n"
+                 "            cmd += ['--user-template', model['user_template']]\n"))
+PREFIX_SEGS = ("    segs = sorted(glob.glob(a.segs), key=lambda p: seg_index(p)[0])\n",
+               "    segs = sorted(json.loads(a.segs) if a.segs.startswith('[') else glob.glob(a.segs),  # ours: a pinned list\n"
+               "                  key=lambda p: seg_index(p)[0])\n")
+PREFIX_BIN = ("artifacts = Path('/kaggle/input/notebooks/estopadilla/ntl-glm-likelihood-train/ntl-bin')\n"
+              "if not (artifacts/'ntl-segrun').is_file():\n"
+              "    artifacts = Path('/kaggle/input/ntl-glm-likelihood-train/ntl-bin')\n",
+              "# ours: the 0.716's ntl-segrun build (estopadilla/ntl-glm-prefix-ab), the one its prefix train features came from\n"
+              "artifacts = Path('/kaggle/input/notebooks/estopadilla/ntl-glm-prefix-ab/ntl-bin')\n"
+              "if not (artifacts/'ntl-segrun').is_file():\n"
+              "    artifacts = Path('/kaggle/input/ntl-glm-prefix-ab/ntl-bin')\n"
+              "import hashlib\n"
+              f"assert hashlib.sha256((artifacts/'ntl-segrun').read_bytes()).hexdigest() == {P716_BIN!r}\n")
+FABLE_RETURN = ("        keep=np.isin(out,['glm-5.3','glm-5.3-flash'])\n        out[~keep]=predicted[~keep]\n",
+                "        keep=np.isin(out,['glm-5.3','glm-5.3-flash'])\n"
+                "        # ours (areebbb's public 0.711, exp064): a base-GLM text the stage moved to claude-fable-5 keeps it\n"
+                "        fable_idx=labels.index('claude-fable-5'); glm_idx=[labels.index('glm-5.3'),labels.index('glm-5.3-flash')]\n"
+                "        base_glm=np.isin(np.asarray(labels)[base.argmax(1)],['glm-5.3','glm-5.3-flash'])\n"
+                "        before=base[:,fable_idx]-base[:,glm_idx].max(axis=1)\n"
+                "        after=post[:,fable_idx]-post[:,glm_idx].max(axis=1)\n"
+                "        keep|=(out=='claude-fable-5')&base_glm&((after-before)>=0.30)&(after>=0.25)\n"
+                "        out[~keep]=predicted[~keep]\n")
+
+
+def prefix_fork(nb, m, fable_return=False):
+    """head_fork's output (a 0.704 fork whose head is the 0.716's prefix member, or a refit on its features) with the
+    0.716's GLM prefix: its run_pipeline.py (per-text user turn), the prefix rows in the work bound, its ntl-segrun
+    build; with fable_return, areebbb's rule in the apex step. m: the kernel metadata, given the binary's source."""
+    cells = [dict(c) for c in nb["cells"]]
+    code = lambda head: [i for i, c in enumerate(cells) if c["cell_type"] == "code" and c["source"].startswith(head)]
+    edits = [(code(GBM_STAGE), PREFIX_STAGE), (code("%%writefile /kaggle/temp/v1/run_pipeline.py\n"), ()),
+             ([i for i, c in enumerate(cells) if c["cell_type"] == "code" and PREFIX_BIN[0] in c["source"]], (PREFIX_BIN,))]
+    if fable_return:
+        edits.append((code("%%writefile apex_postprocess.py\n"), (FABLE_RETURN,)))
+    for idx, pairs in edits:
+        assert len(idx) == 1, pairs
+        src = cells[idx[0]]["source"]
+        if src.startswith("%%writefile /kaggle/temp/v1/run_pipeline.py\n"):
+            src = "%%writefile /kaggle/temp/v1/run_pipeline.py\n" + (V716 / "run_pipeline.py").read_text(encoding="utf-8")
+            pairs = (PREFIX_SEGS,)
+        for a, b in pairs:
+            assert src.count(a) == 1, a
+            src = src.replace(a, b)
+        cells[idx[0]] = dict(cells[idx[0]], source=src)
+    head = cells[0]["source"]
+    assert cells[0]["cell_type"] == "markdown" and head.endswith(". Private.")
+    extra = (f"; GLM reads each text after the user-turn prefix of estopadilla's public [0.716]({P716_URL}) "
+             f"(`{P716['prefix']}`, user turn `{P716['user_template']}`), with that notebook's run_pipeline.py and "
+             "ntl-segrun build")
+    if fable_return:
+        extra += ("; and the apex step keeps a stage move from a GLM base winner to claude-fable-5 (areebbb's public "
+                  "0.711, exp064)")
+    cells[0] = dict(cells[0], source=head[:-len(". Private.")] + extra + ". Private.")
+    assert P716_KERNEL not in m["kernel_sources"]
+    return dict(nb, cells=cells), dict(m, kernel_sources=m["kernel_sources"] + [P716_KERNEL])
 
 
 def routing_fork(nb, coef):

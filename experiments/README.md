@@ -1371,3 +1371,195 @@ numbers in this table are directly comparable. Outputs go to `outputs/expNNN_<sl
 - 13:00 UTC exp060 C sweep (experiments/exp060_c_sweep.py, outputs/exp060/c_sweep.log): his recipe at L256, C 0.01-0.5,
   head alone out of fold. C 0.05 (his) has the lowest log loss (2.419; L160 2.503) and the best stage read (+0.0015);
   GLM-vs-rest AUC is flat 0.848-0.852 for C >= 0.02 (L160 0.843). The refit keeps C 0.05: no C variant.
+- 15:08 UTC: **#124 (ntl-lv704-l320) scored 0.706** = #122 (L256): only 1% of the stage's rows are longer than 320
+  tokens (11% longer than 256), so 320 is in effect the full text and longer cuts cannot add more.
+- 22:55 UTC Code tab + LB CSV (p78/lb/2255): the cut spread.
+  - **sanpier "0.709 | 320-Token GLM Likelihood + Qwen Ensemble"** (16:56, team 0.709): the new public top.
+  - lightningv08 "0.706 | 256-Token GLM + Fable" (14:22, team 0.706) and areebbb 0.706: our published cut, on their bases.
+  - asteriospanoras's "0.709" title is not its team's score (0.706).
+  - Share bar now **> 0.709**.
+- sanpier's 0.709 (pulled to p78/dl_sanpier_709, static diff only) = the soft 0.702 + the 130k budget + **his own
+  320-token refit** of estopadilla's recipe (coef corr 0.91 with ours: his own GLM train run), nothing else. No Fable
+  routing, no post-stage probabilities, penalty 0.05, W 1. But his head ships **entropy_ref 2.368** (estopadilla's /
+  ours: 0.569). v1_stage.py tempers the stack to entropy_ref (T') and blends zl + (W / T') ll. On the stand-in, T'
+  is 0.429 vs 2.730, so his blend is **~6.4x stronger** (w 2.33 vs 0.37). Our W 1-1.5 reads only probed 1-1.5x.
+- **exp062** (experiments/exp062_blend_strength.py, outputs/exp062/run.log): w swept 1-13x out of fold, L160 / L320,
+  vs L160 at 1x (revert).
+  - GLM-mass order: L320 2x +0.0029 [+0.0000, +0.0062], 3x +0.0022, 4.5-9x +0.0014, 13x +0.0002; L160 peaks at 4.5x
+    (+0.0029).
+  - Fable routing: L320 2x +0.0033, 3x +0.0029, 6.4x +0.0025, 9x +0.0028; L160 4.5x / 13x +0.0036.
+  - A stronger blend helps up to ~2-4.5x and is flat beyond. sanpier's 6.4x sits on the plateau. ntl706w's 1.25 W
+    (+0.002 on the soft) agrees in sign.
+- 22:59 UTC: built for 11-21 (build_ntl40.py head_fork; mean_head folds each head's scaler into its coefficients,
+  exact to 2e-15). All four: 130k budget, 320-token heads.
+  - **ntl-s702-l320e** (88eecc18): the soft + the mean of our and sanpier's L320 heads (two independent GLM train runs:
+    less train-run noise), sanpier's entropy_ref, W 1.
+  - **ntl-s702-l320s** (14350937): the soft + our L320 head with sanpier's entropy_ref (= his 0.709 with our head).
+  - **ntl-s702-l320e-w05** (612b412b): -l320e at W 0.5 (~3x, the OOF peak).
+  - **ntl-lv704-l320e** (424c8c6f): the 0.704 (routing) + the mean head: routing under the strong blend.
+  - Pushed through p78/push_queue.sh (GPU 17,671 / 75,600 s; the quota refreshes 00:00 UTC). Earlier builds
+    byte-identical. A published winner must credit sanpier for the head and the entropy_ref finding.
+- 23:10 UTC: all four v1 commits COMPLETE (FAST_COMMIT, 25 GLM segments, 3 rows, no traceback). Pulled sources are
+  byte-identical to the builds. p78/midnight_1121.sh submits them at 00:01 UTC 11-21 (order -l320e, -l320s,
+  -l320e-w05, lv704-l320e). The 5th slot is held for the first reads (blend strength).
+- 00:02 UTC 11-21: p78/midnight_1121.sh submitted **#125 ntl-s702-l320e (58640560), #126 -l320s (58640589), #127
+  -l320e-w05 (58640616), #128 ntl-lv704-l320e (58640646)**; 1 slot left on 11-21, held for these reads.
+- 00:20 UTC: kaggle/nlm/publish_head.py writes the public page for #125-#128 if one beats the Code-tab top (> 0.709).
+  - Its header covers: what changed, the blend strength (entropy_ref -> T' -> w, sanpier's finding, exp062), why two
+    heads are averaged (-e variants), the LB A/B table (0.702 / 0.704 / ntl706w / our 0.706s / sanpier 0.709 / this
+    round), how the heads were fitted, how it works, credits (sanpier first, lightningv08, estopadilla, jamesliebel,
+    bill123987, Built with Llama), and running it.
+  - It asserts the scored code cells equal the build. Placeholder-score test pages went to the Trash.
+- 00:40 UTC: pre-built the 5th-slot candidates (not committed): **ntl-s702-l320e-w03** (deab15e6; ~2x) and
+  **ntl-s702-l320e-w15** (7772b840; ~10x). The first reads choose the side. publish_head.py knows both.
+- 01:40 UTC 11-21: committed ntl-s702-l320e-w03 v1 (5th-slot candidate); -w15 was dropped from the queue once exp063
+  pointed elsewhere.
+- **exp063** (experiments/exp063_cover_strength.py, outputs/exp063/run.log): stage cover x blend strength at L320, out of
+  fold (GLM-mass order and Fable routing, revert), vs L320 at cover 0.15 and 6.4x (sanpier's 0.709 recipe).
+  - At 1x the cover is flat: 0.15 -> 0.22 gives +0.0011 (soft). This matches the LB, where the earlier 22% / 130k
+    versions read the same as their 15% bases.
+  - Under a stronger blend the cover pays (soft):
+
+    | strength | cover 0.16 | cover 0.18 | cover 0.20 | cover 0.22 |
+    |---|---|---|---|---|
+    | 2x | +0.0034 | +0.0049 [+0.0011, +0.0089] | +0.0052 | +0.0056 |
+    | 3x | +0.0030 | +0.0052 [+0.0015, +0.0093] | +0.0059 | +0.0063 |
+    | 6.4x | +0.0022 | +0.0045 [+0.0015, +0.0078] | +0.0041 | +0.0034 |
+
+    Fable routing gives +0.0026 to +0.0059 at 0.18-0.22. Cover 0.10-0.12 loses at every strength.
+  - Work bound: estimated token rows on 4,000 test texts (train lengths, L320):
+
+    | cover | token rows |
+    |---|---|
+    | 0.15 | ~115k |
+    | 0.16 | ~123k |
+    | 0.18 | ~136k |
+    | 0.20 | ~150k |
+    | 0.22 | ~163k |
+
+    The stack writes its logits at ~6.7 h, and the stage costs ~3,170 s + 0.0312 s per row (estopadilla's cost model),
+    so 130k ends near 8.8 h. Raising the budget is too close to the 9 h limit. Instead the cover cap goes to 0.20 and
+    the proven 130k budget binds first (~17%; as the lv704-gbm-c22 / apex-style-15 runs at 130k, which completed).
+- 01:50 UTC: built (build_ntl40.py head_fork(cover=0.20); one changed line each vs its 15% build; earlier builds
+  byte-identical):
+  - **ntl-s702-l320e-c20** (5f1eb774): #125 + cover cap 0.20.
+  - **ntl-s702-l320e-w05-c20** (f62ed745): #127 + cover cap 0.20.
+  - **ntl-s702-l320e-w03-c20** (b5360093): -w03 + cover cap 0.20.
+  - All three pushed through p78/push_queue.sh (GPU 3,891 / 75,600 s this week). The 5th 11-21 slot goes to the
+    c20 variant at the strength #125 / #127 favour.
+- 01:56 UTC: v1 commits COMPLETE for ntl-s702-l320e-c20, -w05-c20, -w03-c20 and -w03 (FAST_COMMIT, 25 GLM segments,
+  3 rows, no traceback; pulled code == build). The 5th 11-21 slot waits for #125 (6x) vs #127 (3x): the c20 variant
+  at the better strength goes in then. Waiting costs nothing, since the next slots open at 00:00 UTC 11-22 anyway.
+- 05:39 UTC: **#126 ntl-s702-l320s = 0.709**. That is the soft + our own 320-token head with sanpier's entropy_ref
+  (~6x), and it reproduces his 0.709 with an independent train run. So the stronger blend is the lever, not his head's
+  noise. It ties the Code-tab top (> 0.709 needed), so nothing is shared. #125, #127 and #128 are still pending;
+  watcher re-armed (wait_fewer.sh 6).
+- 05:45 UTC: Code tab + LB CSV (p78/lb/0545).
+  - New first: **areebbb "0.709 | Fingerprints + Sibling Specialis..."** (20:59 11-20). The **team is at 0.711** (last
+    submission 20:43), so the notebook itself may be 0.709 (title) or 0.711. Without the browser the share bar is taken
+    as **> 0.711** until it can be read.
+  - Second: ozertuu "LoRA + Qwen3.8-27B Starter Notebook" (team 0.709) = sanpier's 0.709 with docstrings rewritten.
+  - sanpier, asteriospanoras and orel1986 teams are all at 0.709.
+- Static diff (p78/funcdiff.py; visual cells skipped) of areebbb's notebook vs our ntl-lv704-l320e (#128): the same
+  0.704 line (Fable routing, penalty 0.15, 130k) with:
+  - sanpier's head alone (ours: the mean head);
+  - the 0.704's post-stage probabilities for GLM winners removed;
+  - a "fable_return" rule (kchuang's tok256 on fable_return): the stage's move to claude-fable-5 is kept, not
+    reverted, when the stack's argmax was GLM and the fable-minus-GLM margin rose by >= 0.30 to >= 0.25.
+  - Plus visual cells (off in the rerun) and a final format gate.
+  #128 reads our near-twin of it. Their 0.711 is probably a variant they have not published.
+- 05:55 UTC: **#125 ntl-s702-l320e = 0.708** (mean head, ~6x) vs #126's 0.709 (our head) and sanpier's 0.709 (his
+  head). Averaging the two heads did not pay (-0.001, noise level). Built c20 on #126's head as well: the -c20 variant
+  then reads the cover against a 0.709 base in one line:
+  - **ntl-s702-l320s-c20**: #126 + cover cap 0.20.
+  - **ntl-s702-l320s-w05-c20**: our head at W 0.5 (~3x) + cover cap 0.20.
+- 06:13 UTC: v1 commits COMPLETE for ntl-s702-l320s-c20 (code sha 04464973) and -l320s-w05-c20 (a66420c3)
+  (FAST_COMMIT, 25 GLM segments, 3 rows, no traceback; pulled code == build). publish_head.py knows both.
+  Waiting on #127 (3x) for the 5th slot.
+- 06:15 UTC: **#128 ntl-lv704-l320e = 0.710**, our best. It is lightningv08's 0.704 (Fable routing, post-stage
+  probabilities for GLM winners, penalty 0.15) + the mean 320-token head at ~6x. The soft line with the same head
+  scored 0.708 (#125), so the 0.704's stage changes still add +0.002 under the strong blend.
+  - 0.710 is above sanpier's 0.709. areebbb's team is at 0.711, and whether their Code-tab-leading notebook (titled
+    0.709) scored 0.709 or 0.711 decides whether 0.710 can be shared.
+  - The 5th slot now goes to #128 + cover cap 0.20 (one line): ntl-lv704-l320e-c20.
+- 06:22 UTC: areebbb's notebook score is still unreadable: the page via WebFetch shows only its "0.709" title, the
+  Kaggle SDK has no score field, and the browser extension is not connected. So the share bar stays > 0.711 and the
+  0.710 is not published.
+  - The 0.710 page is ready: kaggle/nlm/publish/ntl-lv704-l320e/ (publish_head.py from the pulled v1 source; the A/B
+    table includes #125 / #126). The ens section now says that the averaging is neutral on the LB.
+  - visibility_of.py: 34 inputs public, 10 HTTPError (rate limit; they read public a minute earlier). Re-run before
+    any publish.
+  - Pushed ntl-lv704-l320e-c20 (ef04e040) and -w05-c20 (d95c4cb2): #128 + cover cap 0.20, at 6x / 3x.
+- 06:26 UTC: **#127 ntl-s702-l320e-w05 = 0.707** (mean head, ~3x) vs #125's 0.708 (~6x). On the LB the 3x blend is no
+  better than 6x; exp062's OOF had preferred 2-4.5x.
+  - Round summary, all at L320 and 130k:
+
+    | submission | base | head | blend | LB |
+    |---|---|---|---|---|
+    | #127 | soft | mean | 3x | 0.707 |
+    | #125 | soft | mean | 6x | 0.708 |
+    | #126 | soft | ours | 6x | 0.709 |
+    | sanpier | soft | his | 6x | 0.709 |
+    | #128 | 0.704 | mean | 6x | **0.710** |
+
+  - The 5th 11-21 slot: **ntl-lv704-l320e-c20** (#128 + cover cap 0.20), queued for a GPU slot since 06:16. Submit
+    when the commit completes and verifies.
+- 06:28 UTC: dropped the ntl-lv704-l320e-w05-c20 push (3x lost on the LB). Built 11-22 candidates on the 0.710 line
+  (each 1-2 cells vs #128):
+  - **ntl-lv704-l320s** (fc2c9edd): our head alone.
+  - **-l320s-c20** (236dba7f): our head alone + cover cap 0.20.
+  - **ntl-lv704-l320e-w15** (6726e643): ~10x.
+  - **-w15-c20** (6e98944d): ~10x + cover cap 0.20.
+  The -c20 read picks between them. They are pushed after today's c20 commit clears.
+- 06:42 UTC: **#129 ntl-lv704-l320e-c20** submitted (sub 58654544) = #128 + cover cap 0.20 (one line). The commit
+  completed at 06:41 (FAST_COMMIT, 25 segments, no traceback; pulled == build). 0 slots left on 11-21. If it scores
+  > 0.711 (> 0.710 if areebbb's notebook turns out to be 0.709), it gets published with publish_head.py (variant to
+  be added).
+- 06:43 UTC: publish_head.py knows #129 (ntl-lv704-l320e-c20) and the four 11-22 candidates.
+  - The cover section of the routing variants quotes exp063's Fable-routing numbers, keyed by (soft order?, W).
+  - A guard stops a never-submitted variant from borrowing a scored submission's number.
+  - The 0.710 page (publish/ntl-lv704-l320e) was rebuilt with #127 in its A/B table.
+  - Pushing the 11-22 candidates through p78/push_queue.sh (GPU 22,984 / 75,600 s, incl. the shared casmi26 runs).
+- 10:05 UTC: the four 11-22 candidates committed (06:43-08:51 pushes; complete by 10:02). Each checks out:
+  FAST_COMMIT, 25 GLM segments verified, no traceback, 3 rows, pulled == build.
+- 10:06 UTC: **exp064** (experiments/exp064_fable_return.py) scores areebbb's "fable_return" rule out of fold at L320
+  under Fable routing. The rule keeps a stage GLM->Fable flip in revert mode when the margin rose >= 0.30 and ends
+  >= 0.25. It is compared with plain revert and with no revert (#128's post-stage probs), at covers 0.15/0.20 and
+  6.4x/9.6x.
+- 10:05 UTC Code tab: **estopadilla's "0.716 | Robust GLM-5.3 Likelihood + User Prefix"** now tops it (his team 0.717
+  on the LB CSV); areebbb's notebook is renamed 0.711 (team 0.711). Our team: 0.710. **Share bar now > 0.716.**
+  - Pulled to p78/dl_estopadilla_716. The V1 payload (base64 tar, sha 8e955eb2) is saved unchanged in
+    kaggle/glmll/v1src716/.
+  - It is the 0.701 (alexchilton v29 = kiro v44) with only the V1 cells changed:
+    1. The stage keeps the top texts that fit instead of falling back: time planner to 8.8 h, cap 30%, and
+       run_pipeline S14 shrinks on an overrun.
+    2. GLM reads each text after `[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Write a single paragraph of about
+       {n_words} words, with no title or headings.<|assistant|><think></think>` (prvsiyan's idea). The 160-token member
+       was refit on train features under that prefix (C 0.05, W 1.5, entropy_ref 0.569, prefix_rows 30). His OOF:
+       0.7028 -> 0.7168.
+  - Inputs = our 0.710's plus estopadilla/ntl-glm-prefix-ab (its ntl-segrun build, sha a9e071e1, and the prefix train
+    scores). The docker image is the same.
+- 10:10 UTC: **exp064** done (outputs/exp064/run.log). Plain revert (#128's apex: the stage's non-GLM calls go back to
+  the residual) plus areebbb's fable_return, vs plain revert:
+  - 0.15 / 6.4x: +0.0027 [+0.0000, +0.0056]
+  - 0.20 / 6.4x: +0.0030 [+0.0004, +0.0059]
+  - 0.15 and 0.20 / 9.6x: +0.0019
+  - The thresholds barely bind: 27-30 flips, ~40% right, against base GLM calls that were right less often.
+  - No revert at all is -0.000 to -0.011 vs revert.
+- 10:15 UTC: exp065 (experiments/exp065_user_prefix.py) on ntl-glm-prefix-ab's latest output gave no usable read. The
+  output holds only 1,899 train texts, with 0 glm-5.3-flash, 4 glm-5.3 and 2 claude-fable-5: the stage's classes were
+  in the earlier 800-text run, and the API serves only the latest output.
+  - The script is kept for the full run below.
+- 10:12-10:14 UTC: **ntl-glmllp-{glm53,flash}** (build_glmll.py `prefix`): all 2,699 train texts under the 0.716's
+  prefix with its run_pipeline.py and ntl-segrun (sha-checked), test-time image, cut 512.
+  - glm53 pushed 10:12. flash is queued: the casmi26 kernels hold the other GPU slot.
+  - GPU 29,331 / 75,600 s before these two.
+- 10:16 UTC: built the port of the 0.716's stage onto #129 (build_ntl40.py `prefix_fork`):
+  - What changes: the 0.716's run_pipeline.py (one line so it takes our pinned segment list); its prefix, user turn and
+    prefix rows in v1_stage.py; its ntl-segrun (sha assert); its prefix member unchanged (W 1.5).
+  - Unchanged: 130k rows, cover cap 20% (on train lengths 130k reaches ~21.6% at 160 tokens + 30 prefix rows, so the
+    cap binds at ~121k rows), the 0.704's routing and typography.
+  - **ntl-lv704-p160-c20** (code 8211d2ae) and **-fr** (c0f3c17e: + fable_return). Queued for commit.
+  - Every cell compiles; the earlier builds are unchanged.
+  - The commit's fast path does not run the stage. The prefix path (run_pipeline S14 + binary) runs in the train
+    kernels above.

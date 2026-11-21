@@ -11,6 +11,7 @@ scores (out/<tag>_scores.npz) rebuild the 160-token features and any longer cut 
     python kaggle/glmll/build_glmll.py 160      # ntl-glmll160-{flash,glm53}/: cut as the test-time stage cuts
     python kaggle/glmll/build_glmll.py 160 1    # ntl-glmll160s1-glm53/: train rows shuffled (seed 1) first
     python kaggle/glmll/build_glmll.py pool     # ntl-glmllpool-{flash,glm53}/: exp053's open-pool rows, cut 160
+    python kaggle/glmll/build_glmll.py prefix   # ntl-glmllp-{flash,glm53}/: the 0.716's user-turn prefix, cut 512
 
 The 512 cut makes each decode of 8 passages as long as its texts (up to 394 tokens); the stage cuts at 160, so most of
 its decodes are 8 x 173 rows. GLM-5.3 and Flash are mixture-of-experts and their per-token scores move with the decode
@@ -89,11 +90,39 @@ pool.loc[POOL_IDS].reset_index()[['id', 'text']].to_csv(TRAIN, index=False)
 print(len(POOL_IDS), 'pool rows', flush=True)'''
 POOL_DATASET = "crtproduction/name-that-llm-open-pool"
 
+# estopadilla's public 0.716: GLM reads each text after a user turn asking for a paragraph of its length (prvsiyan's
+# idea). v1src716/ = that notebook's V1 payload, unchanged; its run_pipeline.py (S14) puts the per-text user turn
+# together from two tokenize calls. ntl-segrun is the 0.716's own build (estopadilla/ntl-glm-prefix-ab), checked by sha.
+SRC716 = HERE / "v1src716"
+DOCKER716 = "gcr.io/kaggle-private-byod/python@sha256:de153e6d303881930c51286216393d56f56b26458d0661350305a1e8144eea01"
+PREFIX716 = json.loads((SRC716 / "ll_model.json").read_text(encoding="utf-8"))
+BIN716 = "a9e071e1529b46f2c79b11a1c0466a83e897bfd01bd0d3fc28f3a859626f25b0"
 
-def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False):
+
+def prefix_run(src):
+    """RUN with the 0.716's prefix, user turn and binary."""
+    pairs = [("PREFIX = '[gMASK]<sop><|system|>Reasoning Effort: Max<|user|><|assistant|><think></think>'   "
+              "# the test-time stage's\n",
+              f"PREFIX, USER = {PREFIX716['prefix']!r}, {PREFIX716['user_template']!r}   # the 0.716's\n"),
+             ("art = sorted(os.path.dirname(p) for p in glob.glob('/kaggle/input/**/ntl-bin/ntl-segrun', recursive=True))[0]\n",
+              "import hashlib\n"
+              "sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()\n"
+              "art = sorted(os.path.dirname(p) for p in glob.glob('/kaggle/input/**/ntl-bin/ntl-segrun', recursive=True)\n"
+              f"             if sha(p) == {BIN716!r})[0]\n"),
+             ("'--prefix', PREFIX]\n", "'--prefix', PREFIX, '--user-template', USER]\n")]
+    for a, b in pairs:
+        assert src.count(a) == 1, a
+        src = src.replace(a, b)
+    return src
+
+
+def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False):
     datasets, pattern, n_seg = MODELS[tag]
     name = (f"ntl-glmll-{tag}" if cut == MAX_TEXT_TOKENS else f"ntl-glmll{cut}-{tag}") if seed is None else \
         f"ntl-glmll{cut}s{seed}-{tag}"
+    if prefix:
+        assert seed is None and not pool and cut == MAX_TEXT_TOKENS
+        name = f"ntl-glmllp-{tag}"
     if pool:
         import pandas as pd
         name, datasets = f"ntl-glmllpool-{tag}", datasets + [POOL_DATASET]
@@ -109,16 +138,26 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False):
              "decode with other passages than in the unshuffled run.")
           + ("" if not pool else " The passages are exp053's 2,000 open-pool rows (kaggle/glmll/pool_rows_v17.csv), "
              "not the train rows."))
+    if prefix:
+        md = (f"# {name}\n\nPer-token log-likelihood of every train passage under "
+              f"{'GLM-5.3-Flash' if tag == 'flash' else 'GLM-5.3'}, read after the user-turn prefix of estopadilla's "
+              "public [0.716](https://www.kaggle.com/code/estopadilla/0-716-robust-glm-5-3-likelihood-user-prefix) "
+              f"(prvsiyan's idea): `{PREFIX716['prefix']}` with the user turn `{PREFIX716['user_template']}`. The three "
+              "code files are that notebook's V1 payload, unchanged; `ntl-segrun` is its build "
+              "([ntl-glm-prefix-ab](https://www.kaggle.com/code/estopadilla/ntl-glm-prefix-ab)); the GGUF segments "
+              f"are jamesliebel's mirrors. Cut at {cut} tokens, so every shorter cut can be rebuilt offline.")
     cells = [{"cell_type": "markdown", "metadata": {}, "source": md}]
     cells.append({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None,
                   "source": "import os\nos.makedirs('/kaggle/temp/glmll', exist_ok=True)"})
     for f in ("segio.py", "features.py", "run_pipeline.py"):
         cells.append({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None,
-                      "source": f"%%writefile /kaggle/temp/glmll/{f}\n" + (SRC / f).read_text(encoding="utf-8")})
+                      "source": f"%%writefile /kaggle/temp/glmll/{f}\n"
+                      + ((SRC716 if prefix else SRC) / f).read_text(encoding="utf-8")})
+    run = RUN.format(tag=tag, pattern=pattern, n_seg=n_seg, max_tok=cut,
+                     seed_line="" if seed is None else f"\nSEED = {seed}",
+                     shuffle=POOL.format(ids=ids) if pool else "" if seed is None else SHUFFLE)
     cells.append({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None,
-                  "source": RUN.format(tag=tag, pattern=pattern, n_seg=n_seg, max_tok=cut,
-                                        seed_line="" if seed is None else f"\nSEED = {seed}",
-                                        shuffle=POOL.format(ids=ids) if pool else "" if seed is None else SHUFFLE)})
+                  "source": prefix_run(run) if prefix else run})
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
     out = HERE / name
@@ -127,18 +166,22 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False):
     meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python",
             "kernel_type": "notebook", "is_private": True, "enable_gpu": True, "enable_tpu": False,
             "enable_internet": False, "dataset_sources": datasets, "competition_sources": ["name-that-llm"],
-            "kernel_sources": ["estopadilla/ntl-glm-likelihood-train"], "model_sources": [],
-            "docker_image": DOCKER, "machine_shape": "NvidiaTeslaT4", "keywords": []}
+            "kernel_sources": ["estopadilla/ntl-glm-prefix-ab" if prefix else "estopadilla/ntl-glm-likelihood-train"],
+            "model_sources": [], "docker_image": DOCKER716 if prefix else DOCKER, "machine_shape": "NvidiaTeslaT4",
+            "keywords": []}
     (out / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"built {name}: {len(cells)} cells")
 
 
 if __name__ == "__main__":
     import sys
-    cut = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] != "pool" else MAX_TEXT_TOKENS
+    cut = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] not in ("pool", "prefix") else MAX_TEXT_TOKENS
     if sys.argv[1:2] == ["pool"]:
         for t in MODELS:
             build(t, 160, pool=True)
+    elif sys.argv[1:2] == ["prefix"]:
+        for t in MODELS:
+            build(t, prefix=True)
     elif len(sys.argv) > 2:   # a shuffled view: GLM-5.3 only (Flash moves 0.005 nats per token from the stage at 160)
         build("glm53", cut, int(sys.argv[2]))
     else:

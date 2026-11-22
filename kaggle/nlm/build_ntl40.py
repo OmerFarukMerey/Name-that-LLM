@@ -656,9 +656,21 @@ def build():
     # 0.710 line (the 0.704's routing / typography, 130k rows, cover cap 20%), his prefix member as is (W 1.5)
     what_p = (f"estopadilla's 160-token prefix member from his public [0.716]({P716_URL}), unchanged (W 1.5, "
               "entropy_ref 0.569)")
-    for name, fr in (("ntl-lv704-p160-c20", False), ("ntl-lv704-p160-c20-fr", True)):
-        nb_, m_ = prefix_fork(head_fork(fable, name, base, P716, what_p, cover=0.20),
+    # #129 (cover cap 0.20) 0.705 vs #128 (0.15) 0.710: the port at both caps
+    for name, fr, cover in (("ntl-lv704-p160-c20", False, 0.20), ("ntl-lv704-p160-c20-fr", True, 0.20),
+                            ("ntl-lv704-p160", False, None), ("ntl-lv704-p160-fr", True, None)):
+        nb_, m_ = prefix_fork(head_fork(fable, name, base, P716, what_p, cover=cover),
                               meta(name, json.loads(FABLE_META.read_text(encoding="utf-8")), True), fable_return=fr)
+        write(name, nb_, m_)
+    # exp065: our 320-token refit on our own train run under his prefix (130,000 rows reach ~18% at 320 tokens, so the
+    # 20% cap does not bind), with fable_return; 3x is exp065's peak (+0.013 at 18%), 6.4x the 0.710's strength
+    p320 = json.loads((L.HEADS / "prefix_new320.json").read_text(encoding="utf-8"))
+    what_r = ("our 320-token refit of estopadilla's prefix member on our own train features under his user-turn prefix "
+              "(exp065)")
+    for name, w in (("ntl-lv704-p320-fr", 3.0), ("ntl-lv704-p320-fr-w64", 6.4)):
+        nb_, m_ = prefix_fork(head_fork(fable, name, base, dict(p320, W=w), what_r + f", W {w:g} (entropy_ref 0.569)",
+                                        cover=0.20),
+                              meta(name, json.loads(FABLE_META.read_text(encoding="utf-8")), True), fable_return=True)
         write(name, nb_, m_)
 
 

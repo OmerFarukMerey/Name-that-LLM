@@ -1563,3 +1563,324 @@ numbers in this table are directly comparable. Outputs go to `outputs/expNNN_<sl
   - Every cell compiles; the earlier builds are unchanged.
   - The commit's fast path does not run the stage. The prefix path (run_pipeline S14 + binary) runs in the train
     kernels above.
+- 12:43 UTC: a DNS outage at 11:48-11:49 failed the pushes of ntl-glmllp-flash, ntl-lv704-p160-c20-fr and -c20 (none
+  ran). Requeued in that order with push_queue2.sh, which retries network errors. ntl-glmllp-glm53 is still running.
+  GPU 39,034 / 75,600 s.
+- 13:05 UTC: **#129 ntl-lv704-l320e-c20 scored 0.705** vs #128's 0.710 (identical but for the stage's cover cap, 0.15
+  -> 0.20, ~17% of texts under the 130k budget). exp063 had it +0.003 OOF. The 2% extra texts cannot flip that many
+  rows by themselves, so most of it is the GLM stage's LB noise (decode neighbours change with the selection), but it
+  is not a gain either. Read for the port candidates (both at cap 0.20): add a 15%-cap hedge. estopadilla's 0.716
+  plans its cover from the time left after S10 (8.8 h deadline, cap 30%, his V1_COST constants), so his scored cover
+  is unknown, likely well above 20%.
+- 13:08 UTC: port hedges at the 15% cap (#128's): **ntl-lv704-p160** (code 439ab513) and **-fr** (f25eaba4), equal
+  to the -c20 builds but for --max-cover (nbdiff: one line). Earlier builds unchanged (sha). Queued for commit
+  (push_queue2.sh). 00:00 plan: the four ports (2 covers x fable_return), plus one exp065-tuned build if it beats
+  the member as is.
+- 13:18 UTC: **ntl-glmllp-glm53 COMPLETE** (13:15). All 2,699 train texts were scored under the 0.716's user-turn prefix,
+  474,046 rows in 772 s of compute, no errors. Token counts equal the old run's on every text. ntl-glmllp-flash was
+  pushed at 13:15 (~1.9 h).
+  Preliminary (scratchpad glm53_only.py, old Flash + new GLM-5.3, out of fold; both heads use C 0.05, so the
+  "C0.05" rows repeat):
+  - GLM-5.3 alone: 160 tokens 0.137 -> 0.151; 320 tokens 0.168 -> 0.172.
+  - Flash + GLM-5.3: 160 tokens 0.190 -> 0.200; 320 tokens 0.222 -> 0.226.
+  - In the stage vs our 0.710's (old+old 320, cover 0.15, 6.4x, Fable routing, revert):
+    - old Flash + new GLM-5.3 at 160: +0.0030 [-0.0019, +0.0078] at 0.15 / 6.4x; +0.0067 at 0.20 / 3x.
+    - at 320: +0.0015 at 0.15 / 6.4x.
+  - Under the prefix the 160 cut is as good as 320, in line with his choice. Gains are within noise so far; the full
+    exp065 waits for Flash.
+- 16:27 UTC: ntl-glmllp-flash has been QUEUED on Kaggle since its 13:15 push, and the user's casmi26-om-fw2d10o95
+  since 12:00. Nothing of ours is running, and the quota is fine (40,990 / 75,600 s), so the wait is Kaggle's. The two
+  queued sessions fill the account's 2-GPU batch, so the four port commits (bd1op5in2, bz65dr00d) cannot push yet;
+  both queues keep retrying. The API has no cancel, and deleting a kernel needs the user's confirmation, so Flash
+  stays in the queue.
+- 20:08 UTC: **ntl-glmllp-flash COMPLETE** (20:04, after ~6 h in Kaggle's queue). **exp065** (outputs/exp065/run.log),
+  out of fold by prompt.
+  - Token counts equal the old runs'. Under the prefix, lp_mean moves 0.36 nats (Flash) and 0.24 (GLM-5.3).
+  - Heads alone: old160 0.190, old320 0.222; new160 0.208, new256 0.231, new320 0.239.
+  - His member on our new160 features agrees with our all-train refit on 77.5% of argmaxes (in-sample 0.262 vs
+    0.258): it transfers to our run.
+  - Vs our 0.710's stage (old320, 0.15, 6.4x, Fable routing, revert; 0.6705):
+    - new160 (his recipe), revert: 0.15 +0.004-0.006; 0.20 +0.009-0.010, flat in strength 1.5x-9.6x.
+    - new160, fable_return: +0.0015-0.0025 more everywhere (0.20 1.5x +0.0111 [+0.0048, +0.0178]).
+    - new320 > new256 > new160 by +0.002-0.004. new320 0.20 3x return +0.0152 [+0.0085, +0.0212]; at 0.18 (where
+      130k rows bind at 320 tokens) +0.0134.
+    - 3x is new320's peak (1.5x +0.0137, 6.4x +0.0119 at 0.20 return).
+    - Old heads: return +0.0027 over revert (old320 0.20 6.4x: +0.0060 vs +0.0033), as in exp064.
+  - OOF prefers 0.20-0.25 cover for the new heads (+0.005 over 0.15), but #129 read cover -0.005 on the LB. The 0.716
+    (up to 30%) scored 0.716 and 0.715, so the prefix member at wide cover holds on his base.
+  - Exported heads/prefix_new160.json and prefix_new320.json (all train, his prefix keys, cut set).
+- 20:08 UTC: builds **ntl-lv704-p320-fr** (code 0b7c5262; our new320 refit, W 3, 130k rows, cap 0.20 -> ~18%,
+  fable_return) and **-w64** (510e68bc; W 6.4, the 0.710's strength). Only the head JSON and one comment differ from
+  -p160-c20-fr (nbdiff); earlier builds unchanged. Queue (b8zq07aho): p320-fr, p160-fr, p320-fr-w64. Dropped p160
+  (15%, revert: OOF +0.0045, the weakest). Kaggle: p160-c20-fr queued since 17:20; p160-c20 pushed 20:05. GPU 48,148
+  / 75,600 s.
+- 20:11 UTC: midnight_1122.sh (b9pfhuqz4) is armed. From 00:01 UTC 11-22 it submits each candidate's v1 once its
+  commit is COMPLETE and verify_commit.py passes, best first among those ready:
+  - order: p320-fr, p160-c20-fr, p320-fr-w64, p160-c20;
+  - verify_commit.py checks that the pulled code sha equals the local build, the log has no traceback and shows
+    FAST_COMMIT, and the parquet is 3 x [id, model]. It passed on #129's commit and failed a swapped notebook;
+  - at most 4 submissions dated 11-22: the 5th waits for the first scores, with p160-fr (15%) as the cover hedge.
+- 20:45 UTC: **ntl-lv704-p160-c20-fr and -c20 commits COMPLETE** (20:43). verify_commit.py OK for both: pulled code
+  equals the build, no traceback, FAST_COMMIT, 3 rows. "Verified 25 GLM segments, CUDA runtime and two tokenizers"
+  ran with the prefix-ab binary (its sha is asserted in the setup cell). The setup smoke test uses the old 13-row
+  prefix, as the 0.716's does; the commit does not run the stage. Static checks of the stage path:
+  - the run_pipeline call equals the 0.716's: --prefix model['prefix'], --user-template model['user_template'],
+    prefix_rows in the row estimate;
+  - the notebook's segio.py and features.py equal the 0.716's byte for byte, and run_pipeline.py differs only by our
+    pinned-list --segs;
+  - both stages read {tag}_features.csv from run_pipeline (features.text_features).
+  ntl-lv704-p320-fr was pushed at 20:08 and p160-fr at 20:21.
+- 22:01 UTC: **ntl-lv704-p320-fr (20:44), p160-fr (21:52) and p320-fr-w64 (22:00) commits COMPLETE**; verify_commit.py
+  OK for all three. Their smoke tests also cut at 160 (the setup cell's fixed `--max-text-tokens 160` with the old
+  prefix, as in the 0.716). The 320 builds' stage reads max_text_tokens 320 from the head and asserts that the test cut
+  matches it. midnight_1122.sh submits p320-fr, p160-c20-fr, p320-fr-w64 and p160-c20 from 00:01 UTC.
+- 22:04 UTC: **Code tab read.** The top is now dhananjayk2609's "Style Fingerprints + LLM Ensemble" V19 at 0.717, which
+  is the 0.716 run verbatim plus EDA. lightningv08 cites it as 0.717, and the LB CSV has the team at 0.717. **Share bar
+  now > 0.717.** Other notebooks read statically:
+  - mzishran's V6 is the 0.716 plus keeping GLM→Fable moves through the post-processing. That is our fable_return.
+  - lightningv08's latest is the 0.716 plus his V27 same-family frequency correction. V27 itself scored 0.711, the same
+    as its base, MathleteUTD's 0.711.
+  All of them run on the 0.716 base, which uses Kirill's 4404 data, so none is a base for us. Nothing new to port.
+- 22:09 UTC: **exp066 (experiments/exp066_prefix_cut.py, outputs/exp066/run.log): longer and multi-cut prefix heads.**
+  Train text tokens have a median of 130; 38% are over 160 and 0.7% over 320. So a 512-token head is the 320 head
+  (alone 0.2405 vs 0.2390). The row budget (130k on 4,000, scaled to train) reaches an 18.2% cover at both cuts.
+  Against the p320-fr stand-in (new320, 18%, 3x, return; 0.6839, +0.0134 over the reference), paired bootstraps by
+  prompt at the budget cover:
+  - new512 at 3x: +0.0004 [+0.0000, +0.0011];
+  - new160 and new320 features in one LR (108 columns), at 2x and at 3x: −0.0004;
+  - the same with 512 tokens in place of 320: −0.0007;
+  - 4.5x is worse for every head.
+  No new build: p320-fr at 3x stays the best of these heads.
+  kaggle/nlm/publish_prefix.py drafted (share page for the five prefix builds, used only if one scores > 0.717). A dry
+  run with placeholder scores builds all five; the pages were trashed.
+  Correction: kirilltym/ntl-spectral-style-heads-paired-4404 is an input of the whole 0.704 line. Our #128, the prefix
+  ports and the published 0.706 attach it, and the 0.716's inputs are the same plus ntl-glm-prefix-ab. So a direct fork
+  of the 0.716 is possible. Our rule is only not to train our own members on those passages.
+- 22:13 UTC: **Built and pushed two forks of estopadilla's 0.716** (kaggle/nlm/build_f716.py,
+  upstream_estopadilla_716_v5.ipynb). Our copy is version 5; its code cells equal the scored version 3's (checked with
+  pull_version.py). The forks drop its deleted kernel source; dhananjayk2609's copy scored 0.717 without it.
+  - **ntl-f716-p320-fr**: one new cell after the V1 setup writes our prefix_new320 head (W 1.5, his strength) over his
+    160-token member. His v1_stage reads max_text_tokens from the head, so his time planner counts 320-token rows,
+    still up to 30% cover. lumibee's post-processing also keeps V1's GLM→Fable moves: a text the stack called GLM that
+    V1 moved to claude-fable-5 is not overwritten by the residual. This is exp065's "return" (+0.0015 to +0.0025 out
+    of fold) and mzishran's V6.
+  - **ntl-f716-p320**: the head only.
+  Out of fold at 25–30% cover with return: new320 at 1.5x scores +0.0145 vs new160's +0.0123. Expected about +0.004
+  over the 0.716 in all. These are candidates for the 5th slot / 11-23, next to the 0.704-line ports.
+- 22:22 UTC: **ntl-f716-p320-fr and ntl-f716-p320 commits COMPLETE** (22:21, 8 min each). verify_commit.py passes
+  both: pulled code = the build, no traceback, FAST_COMMIT, 3 rows. All 35 sources and 9 models are mounted, so
+  dropping the deleted kernel source costs nothing. "V1 checks OK: binary sha256 + CUDA libraries, 6 + 19 segments,
+  GPU smoke test". Ready to submit (v1) as the 5th slot or on 11-23.
+- 00:03 UTC 11-22: midnight_1122.sh submitted #130 ntl-lv704-p320-fr, #131 -p160-c20-fr, #132 -p320-fr-w64 and #133
+  -p160-c20 (00:01-00:02, each re-verified first); logged in submissions/INDEX.md. Score watcher bsz0tkm1d armed.
+- 00:06 UTC: kaggle/nlm/publish_f716.py drafted: the share page for the 0.716 forks (our header, a note before our
+  head cell, then the 0.716's own text and cells; the scored code must equal the build). Dry run with placeholder
+  scores built both pages; trashed.
+- 00:08 UTC: **Code tab / LB CSV read.** dennis6886's "GLM User Prefix - Guarded Fable Return" (ran 16:32 11-21) now
+  heads the score-sorted Code tab; his team is 0.719 on the LB CSV (submitted 16:40). **Share bar now > 0.719.**
+  Static read (nbdiff vs the 0.716 v5): the 0.716 plus areebbb's guarded return in lumibee's post-processing (keep a
+  stage GLM->Fable move when the Fable-minus-best-GLM margin rose >= 0.30 and ends >= 0.25), computed on post-stage
+  logits that his patched v1_stage saves. mzishran's unguarded return on the 0.716: team 0.717. exp064 had the
+  guard binding on 1 text in ~28, so 0.719 vs 0.717 is mostly LB noise; the return itself is in both. Our
+  ntl-f716-p320-fr = that config (unguarded) + our 320-token head.
+- 00:12 UTC: **Does the 320-token head pay on the 0.716?** It depends on whether the 0.716's GLM stage reaches its 30%
+  cap on the hidden test or is cut by time. Its planner fits texts into the time left before 8.8 h (after NB_T0)
+  with V1_COST (fixed 1,350 + 1,820 s, 0.0113 + 0.0199 s per row) and a 10% margin. A 320 cut costs 19% more rows per
+  text (train lengths, his tok_per_char x 1.05, + 30 prefix rows: 183 vs 154).
+  - Our ntl-glmllp-glm53 run (474,046 rows) took 10,913 s against the planner's 11,247 s, so the row costs are about
+    right at scale; his 360-text rehearsal (actual 908 / 2,057 s vs 1,952 / 2,878 s estimated) says the fixed parts
+    are overestimated at small sizes. Not enough points to recalibrate safely: no build.
+  - Time left for the stage is unknown (no hidden log): RUN_LIMIT 7.0 h gives >= 1.8 h (planner: 13% cover at 160,
+    11% at 320), his S10 note (~6.7 h) ~18% / 15.5%, a linear scale-up of his rehearsal the 30% cap.
+  - exp065 (return, 1.5x) at those covers, 320 vs 160: -0.0008, -0.0014, +0.0022. So f716-p320-fr ~= the 0.716 +
+    return (0.717-0.719 on the board) +-0.002, not a clear step past 0.719.
+  - (Corrected 00:23: an earlier line here said the 0.716 sets NB_T0 after comp_stack.py. It does not: NB_T0 is set
+    in the setup cell, so comp_stack's failing ~30+ min comes out of the stack's and V1's time inside the 8.8 h.)
+  - GPU 51,545 / 75,600 s (refresh 11-28): no room for a free full-size rehearsal (~9 h).
+- 00:23 UTC: **exp067** (experiments/exp067_f716_regimes.py, outputs/exp067/run.log): the f716 forks under the
+  0.716's own stage order (GLM mass, no Fable routing), at the covers its planner reaches for a given time left
+  (V1_COST, 180 s reserve, 10% margin, train lengths; 4,000 texts). Return at 1.5x, vs dennis6886's config (his
+  160-token member + return), paired bootstrap by prompt:
+
+  | time left | covers 160 / 256 / 320 | 256 | 320 |
+  |---|---|---:|---:|
+  | 1.8 h (RUN_LIMIT) | 13.3 / 11.5 / 11.2% | -0.0015 | -0.0015 |
+  | 2.1 h (S10 note) | 18.4 / 15.9 / 15.5% | -0.0007 | -0.0018 |
+  | 2.4 h | 23.5 / 20.3 / 19.8% | +0.0015 | +0.0015 |
+  | 2.7 h | 28.6 / 24.7 / 24.1% | +0.0018 | +0.0015 |
+  | cap (30 / 28%) | | | +0.0022 |
+
+  CIs are about ±0.003. 3x moves these by -0.001 to +0.001. The return alone adds +0.0011 to +0.0015 over the
+  0.716's setting at every cover, and Fable routing adds nothing (-0.0004 to +0.0004). So on the 0.716 a longer head
+  only pays if the stage gets about 2.3 h or more, which is unknown. ntl-f716-p320-fr is about the 0.716 + return,
+  give or take 0.002, not a clear step past 0.719. Still the 5th-slot candidate unless the 11-22 scores argue
+  against our 320 head (#130 vs #131).
+  - Considered and dropped:
+    - Skipping comp_stack.py (it always fails, ~30+ min) frees that time, but infer.py's GSQ gate (start before
+      NB_T0 + 4.5 h, up to 1.5 h) might then run where it was skipped, so the stage's time could go either way.
+    - A "skip + V1 deadline 9.2 h" build was made and trashed: with NB_T0 early, it could run past 9 h.
+- 00:32 UTC: **exp068** (experiments/exp068_prefix_head_c.py, outputs/exp068/run.log): the prefix head's C (his recipe
+  0.05; train has 149-150 rows per class, so C is the recipe's one free knob). Out of fold, return:
+  - **160 tokens: C 0.3 to 1 beats 0.05 after the stage** by +0.0019 to +0.0033. This holds in GLM-mass order at
+    13.3 / 18.4 / 23.5 / 30% cover, in revert mode too, and in Fable-routing order at 18 / 20%. C 0.3 at 18 to 30%:
+    +0.0030 [+0.0000, +0.0059]. The head alone is flat (0.208 to 0.210).
+  - It is not just a sharper head: at each head's best blend weight, C 0.3 is still +0.0019 (18.4%) and +0.0030 (30%).
+  - 320 tokens: flat (-0.002 to +0.001).
+  - Exported heads/prefix_new160_c03.json (all train, his prefix keys, cut 160). It reproduces sklearn to 2e-15 and
+    agrees with his member on 70% of train argmaxes (our C 0.05 refit: 77.5%).
+  - Fixed in passing: exp065's load_prefix read z["scores"] inside the list comprehension, so every text's slice held
+    its own decompressed copy of the whole array (12 GB resident; macOS killed exp067/068 twice with swap full).
+    It now reads once (364 MB, same values).
+- 00:32 UTC: **built ntl-f716-p160c03-fr** (build_f716.py, code d6daedb6): the 0.716 + our 160-token refit at C 0.3
+  (W 1.5) + the Fable return. It has the same cut as his member, so it reaches the 0.716's cover whatever time the
+  stage has. Out of fold vs dennis6886's config (his member + return): about +0.003 in every regime (exp067/068),
+  where the 320 head ranges from -0.0018 to +0.0022. The two earlier f716 builds are unchanged (same file sha).
+  Pushed for its commit (push_queue2.sh). It is now the 5th-slot candidate over ntl-f716-p320-fr.
+- 00:34 UTC: robustness of exp068's C 0.3 (scratchpad p80/c_robust.py): 4 fold splits of the head (prompt_folds seeds
+  default/1/2/3) x 4 stand-ins (core, q14v5 alone, no svc4, equal weights), GLM-mass order, return, 1.5x, at
+  13/18/24/30% cover. C 0.3 - C 0.05: 63 of 64 readings >= 0 (one -0.0004), mean about +0.0015. The default split
+  (+0.0030) was the high end. So the refit is a small but consistent gain. ntl-f716-p160c03-fr ~ the 0.716 + return
+  + 0.0015 out of fold, regime-proof. Its commit was pushed at 00:32. publish_f716c.py drafted (its page); the dry run
+  was trashed.
+- 00:41 UTC: **#134 ntl-f716-p160c03-fr submitted** (sub 58694728; commit COMPLETE 00:40, verify_commit.py OK, 35
+  sources and 9 models mounted, V1 checks OK). 0 submissions left on 11-22. The score watcher (bsz0tkm1d) now covers
+  #131-#134 and wakes on the first score.
+
+**06:31 UTC 11-22: #133 ntl-lv704-p160-c20 scored 0.711** (the 0.710 line + estopadilla's 160-token prefix member
+unchanged, W 1.5, cover cap 0.20, revert). vs #128 0.710 (old-prefix L320 head, ~6x, 15%) and #129 0.705 (#128 at 20%):
++0.001 on the LB against exp065's +0.009-0.010 out of fold. The prefix member does not carry the 0.716's +0.015 onto our
+line; his gain sits in the stage path he runs (the robust V1 stage with its time planner, on kiro v44), so the 0.704-line
+ports (#130-#133) are not a route past 0.719. #130/#131/#132/#134 still pending; watcher re-armed on the latest 5.
+
+**06:36 UTC 11-22: #130 ntl-lv704-p320-fr scored 0.714, #132 (-w64) 0.709.** Our 320-token prefix refit on the 0.710
+line with the Fable return at 3x is the best 0.704-line port (#133, his 160 member with revert: 0.711), and the same
+head at ~6x is 0.005 lower. All three are below the 0.719 bar; #131 (his member + return) and #134 (the 0.716 fork) are
+still pending.
+
+**06:42 UTC 11-22: #131 ntl-lv704-p160-c20-fr scored 0.712** (vs #133, the same without the return, 0.711). The four
+0.704-line ports: 320 head + return at 3x 0.714 > his member + return 0.712 > his member, revert 0.711 > 320 head +
+return at ~6x 0.709. The return and the 320 head at 3x both read slightly positive on this line; none is near 0.719.
+#134 (the 0.716 fork) is pending.
+
+- 06:43 UTC: **exp069** (experiments/exp069_single_model_cover.py, outputs/exp069/run.log): could one GLM model buy more
+  cover in the same time? Flash alone costs 36% as much per row and 43% of the fixed time, so 2.1 h buys 77% of the
+  test instead of 18%. Out of fold (stand-in stack, mass order, return), against his setting at the planner's cover:
+  - Flash-only head (24 features): -0.017 to -0.025 at every time left; GLM-5.3-only: -0.021 to -0.030.
+  - Hybrid (Flash head on a wide cover + the 54-feature head on its top): -0.004 to +0.003, never above the
+    54-feature head alone. The Flash/GLM-5.3 differences carry the stage; the top 30% by GLM mass already holds 98% of
+    the GLM texts.
+  - The C 0.3 refit stays +0.0019 to +0.0030 at every time left (1.8 to 2.7 h). Dropped.
+- 06:43 UTC: **exp070** (experiments/exp070_planner_calibration.py, outputs/exp070/run.log): the 0.716's time planner.
+  - V1_COST (glm689's constants, "measured at 160,097 rows"): fixed 1,350 s Flash + 1,820 s GLM-5.3. His own
+    rehearsal (360 texts, ~55k rows, same notebook, prefetch off) ran both passes in 2,965 s, under those fixed parts
+    alone. Our ntl-glmllp runs (474,046 rows, segments symlinked from the inputs, prefetch off, as his): Flash 6,264 s,
+    GLM-5.3 10,915 s (his model: 6,711 / 11,247).
+  - A line through both: Flash 199 s + 0.01280 s/row, GLM-5.3 884 s + 0.02116 s/row. At the stage's sizes his model
+    is 10% (113k rows) to 18% (81k rows) above it in total, so it plans fewer texts than fit and never grows the
+    selection later.
+  - Simulated v1_stage.py + run_pipeline S14 (shrink, phi 0.5) on 4,000 train-length texts, sessions 0.8 to 1.6x the
+    fit, read through the out-of-fold cover curve (C 0.3, 1.5x, return; it saturates near 20%):
+
+    | time left | his covers (x0.8-1.3 / x1.45 / x1.6) | fit+25% + adaptive re-plan |
+    |---|---|---|
+    | 1.6 h | 9.7 / 9.7 / 9.7% | 14.5 / 10.7 / 8.3% (13.9% at x1.3) |
+    | 1.8 h | 13.2 / 13.2 / 9.8% | 17.1 / 12.9 / 10.1% (16.4% at x1.3) |
+    | 2.1 h | 18.4 / 14.4 / 9.5% | 20.8 / 16.1 / 12.8% (20.2% at x1.3) |
+    | 2.4 h | 23.4 / 14.7 / 8.8% | 24.5 / 19.3 / 15.4% (23.9% at x1.3) |
+    | 2.7 h | 28.6 / 14.6 / 9.2% | 28.3 / 22.4 / 18.1% (27.6% at x1.3) |
+
+    "Adaptive": GLM-5.3 plans with its estimate times Flash's measured / estimated time (clipped to [1, 2]), so a slow
+    session sizes GLM-5.3 for its speed instead of shrinking mid-run (his planner falls to ~9-15% at x1.45+).
+    fit+25% (+15% on the fixed parts) with the re-plan covers at least his everywhere except >= 2.7 h at <= x1.3
+    (-0.3 to -1.0 points, on the flat part). OOF: +0.0055 at 1.8 h, +0.0015 at 2.1 h, ~0 from 2.4 h. infer.py's gates
+    (native starts before NB_T0 + 7 h - 1500 s, RUN_LIMIT 7 h) put the hidden run's time left near 1.8-2.3 h.
+  - Plain fit constants (no margin) gain more at x<=1 but lose at x1.15+ (7-10% at x1.3); fit+15% is in between.
+  - After V1, only lumibee's post-processing runs (a logistic fit on train text features, ~1-2 min), so V1 ending
+    nearer its 8.8 h deadline still leaves the 9 h limit ~10 min clear.
+- 06:43 UTC: **built ntl-f716-p160c03-fr-t** (build_f716.py, code 2fa37e55): ntl-f716-p160c03-fr (#134) + one cell
+  between our head cell and the V1 call. It sets V1_COST to fit+25% (fixed_s_flash 229, row_s_flash 0.0160,
+  fixed_s_glm53 1017, row_s_glm53 0.02645) and patches the payload's v1_stage.py in /kaggle/temp/v1 (one line, asserted
+  once) so GLM-5.3's re-plan uses Flash's rate. The patch was tested on a copy of the payload file (text edit +
+  compile only) and every other code cell equals #134's. The earlier builds are unchanged (sha). Pushed for its
+  commit (GPU 52,783 / 75,600 s before it).
+- 06:44 UTC: exp070 follow-up (scratchpad p81/sim320.py): the heads under each planner, mean over sessions x0.8-1.45,
+  against the 0.716's setting (his member, his planner, x1; all in return mode, so add the return's +0.001 against the
+  0.716 itself):
+
+  | time left | his planner: 160 C0.3 / 320 C0.05 / 320 C0.3 (1.5x) | fit+25% adaptive: same |
+  |---|---|---|
+  | 1.6 h | +0.0011 / -0.0052 / -0.0052 | **+0.0059** / +0.0020 / +0.0016 |
+  | 1.8 h | +0.0019 / -0.0007 / -0.0007 | **+0.0063** / +0.0022 / +0.0022 |
+  | 2.1 h | +0.0018 / -0.0036 / -0.0037 | **+0.0033** / -0.0004 / +0.0002 |
+  | 2.4 h | +0.0016 / +0.0000 / +0.0005 | **+0.0033** / +0.0009 / +0.0016 |
+  | 2.7 h | +0.0015 / -0.0004 / +0.0004 | **+0.0030** / +0.0014 / +0.0025 |
+
+  The 160-token C 0.3 member with the refitted planner is best at every time left; 3x is no better. A 320 head stays
+  behind even with the extra cover. ntl-f716-p160c03-fr-t is the 11-23 lead candidate; the p320 forks drop.
+- 07:37 UTC: **ntl-f716-p160c03-fr-t committed** (pushed 06:43, COMPLETE 07:36). FAST_COMMIT path, no traceback, 3-row
+  output; the log prints "V1 planner (ours, exp070): ... + GLM-5.3 re-plan at the Flash rate" after "V1 checks OK", so
+  the one-line patch applied to the real payload's v1_stage.py (its assert passed). The pulled code equals the build
+  (28 code cells). The patched planner itself only runs in the hidden rerun (FAST_COMMIT skips V1). Lead candidate
+  for the first 11-23 slot.
+- 07:39 UTC: second-ticket candidates for 11-23, chosen when #134 scores (build_f716.py; earlier builds unchanged):
+  - **ntl-f716-p160c1-fr-t** (code a328c345): the lead with the C 1 refit (exp068 --export 1 ->
+    heads/prefix_new160_c1.json; exp068 gained an export-only mode, which reproduces prefix_new160_c03.json byte for
+    byte). If #134 confirms the C 0.3 refit, a second ticket on the same direction.
+  - **ntl-f716-fr-t** (code 817ea661): his member unchanged + return + the planner. The planner without our refit,
+    if #134 argues against C 0.3.
+  - Dropped: skipping comp_stack.py (fails after ~30 min on 1,200 texts, likely longer on 4,000: glm9b hidden states
+    of train + test first). It would free V1 time, but infer.py's GSQ (start gate NB_T0 + 4.5 h) and native (share
+    0.40, start gate 6.58 h) could then run where they now may not, so it changes the stack in ways no log shows.
+  Both pushed for commits.
+
+**08:34 UTC 11-22: #134 ntl-f716-p160c03-fr scored 0.714.** The 0.716 family: his code 0.716 / 0.715 (author),
+dhananjayk2609's verbatim copy 0.717, mzishran's unguarded return team 0.717, dennis6886's guarded return 0.719. Our C
+0.3 refit + unguarded return is 0.003-0.005 below the return copies, and the robust stage's identical-code spread looks
+small (0.715-0.717), so the refit's +0.003 out of fold probably does not transfer, as with our earlier refits (exp050's
+gbm head: +0.006 OOF, +0.000 on the board at #108/#109). His member on our train features scores in sample like our
+own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit is just not better on the test.
+- 11-23 lead: **ntl-f716-fr-t** (his member unchanged + return + our planner, exp070). Against the return copies
+  (0.717-0.719) only the planner differs. The C 0.3 / C 1 planner forks (p160c03-fr-t, p160c1-fr-t) drop to reserve.
+- One caution on the planner: on the 0.704 line, cover 0.15 -> 0.20 read -0.005 on the board (#129 vs #128, OOF
+  +0.003), put down to stage noise since it added only ~2% of texts. The planner matters most when the stage is
+  short of time (13% -> 17% at 1.8 h left); at >= 2.1 h it adds 1-2 points of cover.
+- 08:35 UTC: Code tab + LB CSV read. dennis6886's guarded return still heads the Code tab (team 0.719). Every other
+  0.716-family author's team best is 0.717: estopadilla, lightningv08, lumibee (new "0.717 | User-Prefix Likelihood +
+  Robust GLM Apex", 07:49), mzishran (new "When GLM and Fable Disagree", 07:48), dhananjayk2609, asteriospanoras,
+  areebbb, sanpier, kchuang, mgeljim. So 0.716-family code clusters at 0.716-0.717 and 0.719 is its top draw so far;
+  our 0.714 is below the cluster. Bar unchanged: > 0.719. Our team: 0.714 (rank 372).
+- 08:39 UTC: **the hidden run's stage time, from #134's timing.**
+  - #134 (a 0.716 fork) was submitted at 00:41:21 and scored between 08:28 and 08:33, so the whole rerun, queue
+    included, took under 7.9 h. The 0.716's V1 may run until 8.8 h, and under his V1_COST it would end near that
+    deadline whenever its planner, not the 30% cap, set the cover. Even our fitted speed (0.7x his estimate) puts the
+    end at 8.15 h when the stage starts at 7.0 h. So in that run the stage capped at 30% and stopped early.
+  - The 0.704-line ports (fixed 130k rows, ~1.5 h of GLM by the fit) scored in under 6.6 h (00:01 -> 06:31-06:42).
+    That puts this stack (kiro v44 + comp_stack's failing ~40 min) at about 5 h, leaving the 0.716's V1 ~3.8 h:
+    30% at 160 tokens takes ~2.0 h, and ~1.5 h stays unused.
+  - So **the planner refit (exp070) most likely changes nothing on the board**, and ntl-f716-fr-t is just a return
+    copy (0.716-0.719). The question becomes how to use the idle hour.
+  - Out of fold at the 30% cap (scratchpad p81/ens320.py, return):
+    - Our 320-token head, C 0.05 (his C), 1.5x: +0.0022 [-0.0004, +0.0048] over the 160 member. 512 tokens: the same.
+    - 160 + 320 mixes add nothing over 320 alone: geometric/arithmetic +0.0007 to +0.0026, cat features +0.0030
+      at 1.5x but +0.0011 at 3x.
+  - On the board, our 320 refit + return beat his 160 member + return on the 0.704 line (#130 0.714 vs #131 0.712).
+    At 320 tokens his planner still reaches ~29-30% with >= 3 h left; the run then ends near 8.2 h.
+  - **11-23 lead: ntl-f716-p320-fr** (code 031c2307, committed and verified 11-21 22:22): the 0.716 + our 320-token
+    refit at his C and W + the Fable return, using the idle time for twice the context. One submission at 00:00. The
+    second waits for its score, per the goal. Reserve: ntl-f716-fr-t (return + planner), the hedge if the stage is
+    short of time after all.
+- 08:40 UTC: a second GLM pass under the old prefix ("Reasoning Effort: Max", empty user turn) for the idle time?
+  (scratchpad p81/twoprefix.py; old-prefix features from exp050's ntl-glmll runs.) Heads on both prefixes'
+  features (108) beat the new prefix alone, +0.011 at 160 tokens, +0.010 at 320. In the stage at 30% that is +0.0034
+  [-0.0004, +0.0074], but both passes need ~4 h at 30%, more than the ~3.8 h the stage has. At the affordable ~20%:
+  +0.0008. Dropped: no better than one 320-token pass (+0.0022), at twice the GPU time.
+- 08:40 UTC: ntl-f716-p160c1-fr-t commit verified (OK). Reserve only, after #134.
+- 08:41 UTC: armed scratchpad p78/midnight_1123.sh: at 00:01 UTC 11-23 it re-verifies ntl-f716-p320-fr (fresh pull +
+  verify_commit.py; a dry run passed now) and submits v1, only if no 11-23 submission exists. One submission; the
+  next waits for its score. publish_f716.py updated for it:
+  - a "Why there is time for 320 tokens" section (the timing argument above);
+  - dennis6886's 0.719 in the A/B table and the credits;
+  - our #134 as a labelled row. publish_prefix.py had numbered its unsubmitted 15% hedge 134, so the lookup now skips it.
+  Dry run OK, output trashed.
+- 09:14 UTC: ntl-f716-fr-t commit verified (OK, planner line in the log). Reserve: the hedge if the stage turns out short
+  of time. GPU 54,404 / 75,600 s (refresh 11-28).

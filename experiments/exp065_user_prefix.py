@@ -11,6 +11,7 @@ with his run_pipeline.py and ntl-segrun, cut at 512. Heads fitted out of fold by
 Each is blended into the stand-in stack over cover x strength under Fable routing, with the apex step's revert
 (non-GLM stage calls go back to the base) and with exp064's fable_return. Reference: old320 at cover 0.15, 6.4x,
 Fable routing, revert (our 0.710's stage). Strength is relative to his entropy_ref 0.569 at W 1 (his member: 1.5x).
+Exports heads/prefix_new160.json and prefix_new320.json (fit on all train, with his prefix keys) for build_ntl40.py.
 
     python -I experiments/exp065_user_prefix.py <ntl-glmllp-flash output dir> <ntl-glmllp-glm53 output dir>
 """
@@ -44,7 +45,8 @@ def load_prefix(d, tag, ids):
     off = z["offsets"]
     assert len(order) == len(off) - 1 and (np.diff(off) == order.n_tok.to_numpy()).all()
     pos = {k: i for i, k in enumerate(order.id)}
-    return [z["scores"][off[pos[i]]:off[pos[i] + 1]] for i in ids]
+    scores = z["scores"]   # read once: each z["scores"] decompresses a new copy that every slice would keep alive
+    return [scores[off[pos[i]]:off[pos[i] + 1]] for i in ids]
 
 
 def oof_head(M, y, folds, C):
@@ -134,6 +136,13 @@ def main():
         g = paired_bootstrap(y, p, ref, prompts, n=1000)
         print(f"  {name} cover {cover:.2f} {mult:g}x {mode}: {score(p):.4f} {g[0]:+.4f} [{g[1]:+.4f},{g[2]:+.4f}]",
               flush=True)
+    # heads for build_ntl40.py: our refits on our own prefix run (all train), carrying his prefix keys and their cut
+    keys = {k: P716[k] for k in ("prefix", "user_template", "prefix_rows", "tok_per_char")}
+    for name, cut in (("new160", 160), ("new320", 320)):
+        X.export(f"prefix_{name}", designs[name], cols, y, NEW_C, P716["W"],
+                 note=f": user-turn prefix (estopadilla's 0.716), {cut} tokens, our ntl-glmllp-{{flash,glm53}} run")
+        path = X.OUT / "heads" / f"prefix_{name}.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), max_text_tokens=cut, **keys)), encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ scores (out/<tag>_scores.npz) rebuild the 160-token features and any longer cut 
     python kaggle/glmll/build_glmll.py 160 1    # ntl-glmll160s1-glm53/: train rows shuffled (seed 1) first
     python kaggle/glmll/build_glmll.py pool     # ntl-glmllpool-{flash,glm53}/: exp053's open-pool rows, cut 160
     python kaggle/glmll/build_glmll.py prefix   # ntl-glmllp-{flash,glm53}/: the 0.716's user-turn prefix, cut 512
+    python kaggle/glmll/build_glmll.py prefixc  # ntl-glmllpc-flash/: the same with estopadilla's prefix C, Flash only
 
 The 512 cut makes each decode of 8 passages as long as its texts (up to 394 tokens); the stage cuts at 160, so most of
 its decodes are 8 x 173 rows. GLM-5.3 and Flash are mixture-of-experts and their per-token scores move with the decode
@@ -97,13 +98,20 @@ SRC716 = HERE / "v1src716"
 DOCKER716 = "gcr.io/kaggle-private-byod/python@sha256:de153e6d303881930c51286216393d56f56b26458d0661350305a1e8144eea01"
 PREFIX716 = json.loads((SRC716 / "ll_model.json").read_text(encoding="utf-8"))
 BIN716 = "a9e071e1529b46f2c79b11a1c0466a83e897bfd01bd0d3fc28f3a859626f25b0"
+# his "0.717 | Robust GLM V1 on Two Bases" (3.4): prefix C = the 0.716's prefix with a one-sentence reasoning block in
+# place of the empty <think></think> (+0.0056 at W 1 on 800 texts, both models; parked below his +0.008 rule). Flash
+# only here: both models would take ~18,000 s of GPU, more than the quota left this week.
+PREFIX_C = PREFIX716["prefix"].replace("<think></think>", "<think>The user wants a single paragraph with no title or "
+                                     "headings, so I will write one focused paragraph.</think>")
+assert PREFIX_C != PREFIX716["prefix"]
 
 
-def prefix_run(src):
-    """RUN with the 0.716's prefix, user turn and binary."""
+def prefix_run(src, prefix=PREFIX716["prefix"]):
+    """RUN with the 0.716's prefix (or prefix C), user turn and binary."""
     pairs = [("PREFIX = '[gMASK]<sop><|system|>Reasoning Effort: Max<|user|><|assistant|><think></think>'   "
               "# the test-time stage's\n",
-              f"PREFIX, USER = {PREFIX716['prefix']!r}, {PREFIX716['user_template']!r}   # the 0.716's\n"),
+              f"PREFIX, USER = {prefix!r}, {PREFIX716['user_template']!r}   # the 0.716's"
+              + (" (prefix C)" if prefix != PREFIX716["prefix"] else "") + "\n"),
              ("art = sorted(os.path.dirname(p) for p in glob.glob('/kaggle/input/**/ntl-bin/ntl-segrun', recursive=True))[0]\n",
               "import hashlib\n"
               "sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()\n"
@@ -116,13 +124,13 @@ def prefix_run(src):
     return src
 
 
-def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False):
+def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_c=False):
     datasets, pattern, n_seg = MODELS[tag]
     name = (f"ntl-glmll-{tag}" if cut == MAX_TEXT_TOKENS else f"ntl-glmll{cut}-{tag}") if seed is None else \
         f"ntl-glmll{cut}s{seed}-{tag}"
     if prefix:
         assert seed is None and not pool and cut == MAX_TEXT_TOKENS
-        name = f"ntl-glmllp-{tag}"
+        name = f"ntl-glmllp{'c' if prefix_c else ''}-{tag}"
     if pool:
         import pandas as pd
         name, datasets = f"ntl-glmllpool-{tag}", datasets + [POOL_DATASET]
@@ -142,7 +150,10 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False):
         md = (f"# {name}\n\nPer-token log-likelihood of every train passage under "
               f"{'GLM-5.3-Flash' if tag == 'flash' else 'GLM-5.3'}, read after the user-turn prefix of estopadilla's "
               "public [0.716](https://www.kaggle.com/code/estopadilla/0-716-robust-glm-5-3-likelihood-user-prefix) "
-              f"(prvsiyan's idea): `{PREFIX716['prefix']}` with the user turn `{PREFIX716['user_template']}`. The three "
+              f"(prvsiyan's idea): `{PREFIX_C if prefix_c else PREFIX716['prefix']}` with the user turn "
+              f"`{PREFIX716['user_template']}`"
+              + (" (his prefix C, from section 3.4 of [0.717 | Robust GLM V1 on Two Bases](https://www.kaggle.com/code/"
+                 "estopadilla/0-717-robust-glm-v1-on-two-bases-what-failed))" if prefix_c else "") + ". The three "
               "code files are that notebook's V1 payload, unchanged; `ntl-segrun` is its build "
               "([ntl-glm-prefix-ab](https://www.kaggle.com/code/estopadilla/ntl-glm-prefix-ab)); the GGUF segments "
               f"are jamesliebel's mirrors. Cut at {cut} tokens, so every shorter cut can be rebuilt offline.")
@@ -157,7 +168,7 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False):
                      seed_line="" if seed is None else f"\nSEED = {seed}",
                      shuffle=POOL.format(ids=ids) if pool else "" if seed is None else SHUFFLE)
     cells.append({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None,
-                  "source": prefix_run(run) if prefix else run})
+                  "source": prefix_run(run, PREFIX_C if prefix_c else PREFIX716["prefix"]) if prefix else run})
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
     out = HERE / name
@@ -175,10 +186,12 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False):
 
 if __name__ == "__main__":
     import sys
-    cut = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] not in ("pool", "prefix") else MAX_TEXT_TOKENS
+    cut = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] not in ("pool", "prefix", "prefixc") else MAX_TEXT_TOKENS
     if sys.argv[1:2] == ["pool"]:
         for t in MODELS:
             build(t, 160, pool=True)
+    elif sys.argv[1:2] == ["prefixc"]:
+        build("flash", prefix=True, prefix_c=True)
     elif sys.argv[1:2] == ["prefix"]:
         for t in MODELS:
             build(t, prefix=True)

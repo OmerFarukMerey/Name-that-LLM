@@ -18,6 +18,12 @@ measured speed, the cover is at least his everywhere but at >= 2.7 h (-0.3 to -1
 p160c1-fr-t: the same with the C 1 refit (exp068: as good as C 0.3 at 20% cover, -0.0004 at 30%).
 fr-t: his member unchanged (no head cell) + the return + the planner: the planner without our member refit.
 
+p320cl-fr: p320-fr with the head refitted without the 37 train rows whose GLM-5.3 scores the segment runner corrupted
+(exp073: ~1% of texts, mostly the first slot of an 8-text decode batch, in every GLM-5.3 run including his own), and
+the stage leaving test texts with that signature (Flash minus GLM-5.3 mean log p above 1.142 nats) at the S10 call.
+Out of fold vs a head at his run's corruption level: +0.0048 / +0.0037 / +0.0037 / +0.0019 over 4 fold splits;
+p320-fr's head (all rows) reads -0.0004 there.
+
     PYTHONPATH=src python kaggle/nlm/build_f716.py
 """
 import hashlib
@@ -58,7 +64,22 @@ PLAN = ("# ours (exp070): V1's time model refitted on estopadilla's rehearsal (3
         "print('V1 planner (ours, exp070):', V1_COST, '+ GLM-5.3 re-plan at the Flash rate', flush=True)\n")
 
 
-def fork(nb, name, W, fr, head="prefix_new320", cut=320, C=None, plan=False):
+SKIP = ("# ours (exp073): GLM-5.3's segment runner corrupts ~1% of texts (mostly the first slot of an 8-text decode\n"
+        "# batch); a selected text whose GLM-5.3 mean log p is far below Flash's keeps the S10 call\n"
+        "_p = V1_DIR / 'v1_stage.py'\n"
+        "_s = _p.read_text()\n"
+        "_a = '    after[sel] = (zl[sel] + w * ll).argmax(1)\\n'\n"
+        "assert _s.count(_a) == 1, 'v1_stage.py is not the 0.716 payload'\n"
+        "_p.write_text(_s.replace(_a, _a\n"
+        "    + \"    _d = (feats['flash']['lp_mean'] - feats['glm53']['lp_mean']).to_numpy()  # ours (exp073)\\n\"\n"
+        "    + \"    _bad = np.asarray(sel)[_d > float(model['skip_d_lp_mean'])]\\n\"\n"
+        "    + \"    after[_bad] = before[_bad]\\n\"\n"
+        "    + \"    save(skipped_corrupt=int(len(_bad)), skipped_ids=[ids[i] for i in _bad])\\n\"))\n"
+        "print('V1 skip of corrupted GLM-5.3 rows (ours, exp073): d:lp_mean >', "
+        "json.loads((V1_DIR / 'll_model.json').read_text())['skip_d_lp_mean'], flush=True)\n")
+
+
+def fork(nb, name, W, fr, head="prefix_new320", cut=320, C=None, plan=False, skip=False):
     cells = [dict(c) for c in nb["cells"]]
     code = lambda head: [i for i, c in enumerate(cells) if c["cell_type"] == "code" and c["source"].startswith(head)]
     setup, apex = code(V1_SETUP), code(APEX)
@@ -69,12 +90,16 @@ def fork(nb, name, W, fr, head="prefix_new320", cut=320, C=None, plan=False):
         model = json.loads((HEADS / f"{head}.json").read_text(encoding="utf-8"))
         assert model["max_text_tokens"] == cut and model["C"] == (C or 0.05)
         his = json.loads((HERE.parent / "glmll" / "v1src716" / "ll_model.json").read_text(encoding="utf-8"))
-        fitted = ("coef", "intercept", "mean", "scale", "source", "max_text_tokens", "C")
+        fitted = ("coef", "intercept", "mean", "scale", "source", "max_text_tokens", "C") + (
+            ("train_rows", "skip_d_lp_mean") if skip else ())
+        assert skip == ("skip_d_lp_mean" in model)
         assert {k: v for k, v in model.items() if k not in fitted} \
             == {k: v for k, v in his.items() if k not in fitted + ("train_changed_in_sample",)}
         model = dict(model, W=W)
         what = (f"our {cut}-token refit of estopadilla's prefix member on our own train run under his user-turn prefix "
-                + (f"(exp065), " if C is None else f"at C {C:g} (exp068; his C 0.05), ") + f"W {W:g} (entropy_ref 0.569)")
+                + (f"(exp065), " if C is None else f"at C {C:g} (exp068; his C 0.05), ") + f"W {W:g} (entropy_ref 0.569)"
+                + (f", fitted without the {2699 - model['train_rows']} train rows with corrupted GLM-5.3 scores "
+                   "(exp073)" if skip else ""))
         head_cell = {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
                      "source": f"# ours: {what}\n(V1_DIR / 'll_model.json').write_text({json.dumps(model)!r})\n"}
     if fr:
@@ -82,10 +107,13 @@ def fork(nb, name, W, fr, head="prefix_new320", cut=320, C=None, plan=False):
         assert src.count(FR[0]) == 1
         cells[apex[0]] = dict(cells[apex[0]], source=src.replace(*FR))
     plan_cell = {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": PLAN}
-    cells[setup[0] + 1:setup[0] + 1] = ([head_cell] if head_cell else []) + ([plan_cell] if plan else [])
+    skip_cell = {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": SKIP}
+    cells[setup[0] + 1:setup[0] + 1] = ([head_cell] if head_cell else []) + ([plan_cell] if plan else []) + (
+        [skip_cell] if skip else [])
     desc = f"the V1 stage's member is {what}" + (
         "; lumibee's post-processing keeps V1's GLM-to-Fable moves (exp065 'return')" if fr else "") + (
-        "; V1 plans with our refitted time model and re-plans GLM-5.3 at Flash's measured rate (exp070)" if plan else "")
+        "; V1 plans with our refitted time model and re-plans GLM-5.3 at Flash's measured rate (exp070)" if plan else "") + (
+        "; V1 leaves texts with corrupted GLM-5.3 scores at the S10 call (exp073)" if skip else "")
     return dict(nb, cells=[{"cell_type": "markdown", "metadata": {}, "source":
                             f"# {name}\n\nestopadilla's public [0.716 | Robust GLM-5.3 Likelihood + User Prefix]({URL}) "
                             f"(version 5, code = the scored version 3), every other code cell unchanged; {desc}. "
@@ -112,6 +140,8 @@ def build():
     write(name, fork(nb, name, 1.5, True, "prefix_new160_c1", 160, 1.0, plan=True), meta(name, up, True))
     name = "ntl-f716-fr-t"
     write(name, fork(nb, name, None, True, None, plan=True), meta(name, up, True))
+    name = "ntl-f716-p320cl-fr"
+    write(name, fork(nb, name, 1.5, True, "prefix_new320_clean", 320, skip=True), meta(name, up, True))
 
 
 if __name__ == "__main__":

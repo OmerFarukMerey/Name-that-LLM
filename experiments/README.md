@@ -1884,3 +1884,170 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   Dry run OK, output trashed.
 - 09:14 UTC: ntl-f716-fr-t commit verified (OK, planner line in the log). Reserve: the hedge if the stage turns out short
   of time. GPU 54,404 / 75,600 s (refresh 11-28).
+- 2026-11-22 22:19 UTC: Code tab + LB CSV read (22:17 UTC). New: areebbb's "0.719 | Preserve GLM-to-Fable Corrections" (team 0.719)
+  and hcluo8888's ntl-0719-glm-prefix-fable-gate (team 0.718). Static read: both are the 0.716 plus one rule,
+  dennis6886's guarded Fable return. A stack-GLM text the stage moved to claude-fable-5 keeps it only if Fable's
+  margin over the best GLM grew by >= 0.30 and ends >= 0.25 (blend units), and the apex step's fallback is turned
+  into a raise. Teams with return copies: dennis6886 and areebbb 0.719; hcluo8888, mzishran, feiyu26, goodpjw2008,
+  asteriospanoras and uninhibitedscholar 0.718. Plain 0.716 copies stay at 0.717. Bar unchanged: > 0.719. Ours: 0.714.
+- 2026-11-22 22:19 UTC: scratchpad p82/guard_cover.py (out of fold, mass order, 1.5x, C 0.05 heads, vs the 160 member at 30% + return):
+  - The guard costs OOF: 160 guard -0.0011 [-0.0026, +0.0004] vs the unguarded return; 320 guard +0.0011 vs 320
+    return +0.0022. It changes 0.48% of predictions. Our unguarded return (all ntl-f716-*-fr builds) stays.
+  - Cover above 30% buys nothing: every head and mode is flat from 35% to 100%, slightly below 30% (320 return: 30%
+    +0.0022, 35-100% +0.0015). Beyond the top third by GLM mass the blend no longer moves predictions to GLM, so
+    the idle stage time is better spent on context (320 tokens) than on cover.
+  - So the 11-23 lead stands: ntl-f716-p320-fr (320 head, 30% cap, unguarded return).
+- 2026-11-23 00:32 UTC: #135 ntl-f716-p320-fr submitted 00:01:22 UTC by p78/midnight_1123.sh (sub 58747886, fresh verify OK); score
+  watcher armed (p78/wait_fewer.sh 1).
+- 2026-11-23 00:32 UTC: blend strength for the 320 head at 25%/30% (scratchpad p82/w320.py; mass order, unguarded return, vs the 160
+  member at 30%, 1.5x; 4 fold splits). At 30%:
+  - 1x: -0.0015 to -0.0037.
+  - 1.5x (his W, = #135): +0.0022 / +0.0019 / +0.0022 / +0.0011; bootstrap +0.0022 [-0.0004, +0.0048] on the
+    default split.
+  - 2x: +0.0004 to +0.0022. 2.5x: +0.0007 to +0.0030. 3x: -0.0000 to +0.0019.
+  - So #135's W 1.5 is at the plateau and positive on every split; no W variant to queue. 25% reads the same.
+- 2026-11-23 01:35 UTC: read estopadilla's newer public notebook "0.717 | Robust GLM V1 on Two Bases + What Failed" (the 0.716's stage
+  on lightningv08's 0.704 base: 0.716 / 0.717; resubmission noise about +-0.001). Ten measured dead ends there; the
+  ones that touch our plans:
+  - cover saturates at 25-30% (as p82/guard_cover.py);
+  - his 256/320 cuts were measured with the old prefix A only, never with the user-turn member ("someone has refit it
+    publicly; its score will say more"): #135 is that test;
+  - token-contrast features overfit; pool texts and pseudo-labels for the member hurt; pool sibling specialists on
+    the 0.716 scored 0.704 on the board (-0.011);
+  - **prefix C** (3.4): the 0.716's prefix with a one-sentence reasoning block in <think> ("The user wants a single
+    paragraph with no title or headings, so I will write one focused paragraph.") gives +0.0056 [+0.0008, +0.0104]
+    at W 1 on 800 texts (both models), +0.0033 nested. He parked it below his +0.008 rule as "a cheap bet if you have
+    quota left: same cost in the test".
+- 2026-11-23 01:35 UTC: GPU 58,539 / 75,600 s (refresh 11-28; shared with the user's other kernels). Both models under C would need
+  ~18,000 s, so Flash only. build_glmll.py gained a prefixc mode (ntl-glmllpc-flash: Flash under prefix C, cut 512,
+  otherwise the same settings and row order as ntl-glmllp-flash; prefix diff checked). Pushed 01:34 UTC
+  (~6,300 s expected); waiting on it. exp071_prefix_c_flash.py (heads on Flash C + GLM-5.3 B vs B, 160/320, 4
+  splits, 30%, return) sanity-run with B as C: deltas 0.
+- 2026-11-23 03:25 UTC: **exp071** (experiments/exp071_prefix_c_flash.py; ntl-glmllpc-flash done 03:24 UTC, 6,554 s, 528,026 rows
+  vs 474,046 under prefix B: the longer prefix adds ~20 rows per text). Out of fold, 4 fold splits, 30%, return, vs B
+  at the same cut, 1.5x:
+  - Flash reads the texts more easily after prefix C (mean log-prob +0.06 per token), but its features barely change
+    (B/C correlation median 0.97, min 0.90).
+  - 160 tokens: CB +0.0015 / +0.0011 / +0.0026 / +0.0015 (bootstrap +0.0015 [-0.0026, +0.0056]); BCB (both Flash
+    views) +0.0011 to -0.0011.
+  - 320 tokens (#135's cut): CB +0.0004 / -0.0007 / +0.0004 / +0.0007 (+0.0004 [-0.0033, +0.0041]); BCB the same.
+    320 B (0.6854) still beats 160 CB (0.6846).
+  - Dropped: no gain at 320, and C costs ~11% more Flash rows in the test. (His +0.0056 was both models at W 1.)
+  - GPU now 65,115 / 75,600 s (refresh 11-28): ~10,500 s left this week.
+- 2026-11-23 03:41 UTC: **exp072** (experiments/exp072_test_mix.py, outputs/exp072/run.log): test-like draws of train (the stage, its
+  temperature match and the Sinkhorn re-run on each drawn set; 600 draws) do not explain #134. Against 160 return:
+  - full: revert -0.0015, guard -0.0011, C 0.3 +0.0030, 320 +0.0022;
+  - 2 answers per prompt: -0.0021 / -0.0012 / +0.0021 / +0.0016;
+  - 1-3 per prompt with class weights exp(N(0, 0.5)): -0.0016 / -0.0011 / +0.0017 / +0.0021.
+  So the board's ranking (C 0.3 refit 0.714 below the 0.716 + return) is not a test-composition effect.
+- 2026-11-23 03:41 UTC: **GLM-5.3 batch-slot corruption** (scratchpad p82/scaler_cmp.py, glm_outliers.py, slot_bug.py, slot_shift.py):
+  - His member's scaler (ll_model.json mean/scale, his train run) vs our ntl-glmllp run at 160 tokens: means agree within
+    0.08 sd, Flash sds agree, but GLM-5.3 sds are 10-50% larger in ours (d:lp_mean 0.350 vs 0.245, d:logrank_mean
+    0.193 vs 0.128).
+  - Cause: ~1% of texts get GLM-5.3 log-probs far below Flash's (mean log p -5 to -8.5 per token where Flash reads -1.5
+    to -3). Of the 27 worst (d:lp_mean > median + 6 MAD-sd), 20 sit in the first slot of an 8-text decode batch, 4 in
+    the second, 3 in the third; none in slots 3-7.
+  - Every GLM-5.3 run shows it: exp050 old prefix (26), exp051 160 cut (8) and its shuffled twin (6, at its own slot-0
+    texts), exp053 pool texts (14 of 2,000), ntl-glmllp prefix B (27), and estopadilla's own prefix A/B run (12 of
+    1,899; all 10 extreme ones in slot 0). Flash never shows it. Two runs in the same order flag the same texts (23 of 26):
+    it follows batch composition, so the hidden run has its own ~1% among its slot-0 texts.
+- 2026-11-23 03:41 UTC: **exp073** (experiments/exp073_slot0_clean.py, outputs/exp073/grid.log): flag = d:lp_mean > median + K MAD-sd (train
+  constants per cut). Reference "his-level" = the 160-token head with only the 16 mildest of the 27 corrupted rows kept,
+  which brings d:lp_mean's sd to his scaler's 0.2445 (his run's corruption level). Out of fold, 30%, 1.5x, return, 4
+  fold splits, vs his-level:
+  - Our all-rows 320 head (= #135): -0.0004 / +0.0000 / -0.0007 / -0.0030. So #135 should read about his member + return.
+    Our earlier refit gains (exp065/068) were measured against our own all-rows 160 head, which sits 0.002-0.004 below
+    his-level: that fits #134 (C 0.3) not beating his member on the board.
+  - Clean 320 (trained without the K 4 rows, 37; test texts above K 6 skipped): +0.0048 / +0.0037 / +0.0037 / +0.0019,
+    bootstrap +0.0047 [+0.0007, +0.0086]. K 3-8 for training are all positive (K 4-6 best). Skipping test rows adds
+    +0.0004 on every split. Clean 160: +0.0041 / +0.0037 / +0.0026 / +0.0019 at K 4. C 0.3 is worse than C 0.05
+    once clean.
+  - Test-like draws vs his-level: clean 320 +0.0051 (k2) / +0.0057 (mix), above zero in 77-79% of draws; dirty 320 +0.0000 /
+    +0.0012.
+  - Exported heads/prefix_new320_clean.json (2,662 rows, skip_d_lp_mean 1.1418) and prefix_new160_clean.json (2,664,
+    1.1993). Our feature code equals the stage's features CSV to 4e-16 (lp_mean, lp_q50, ent_mean, n_tok).
+- 2026-11-23 03:41 UTC: **ntl-f716-p320cl-fr** (build_f716.py, code sha 26b43b92): p320-fr with the clean 320 head plus a cell that patches
+  the payload's v1_stage.py (one anchor, asserted) so selected texts with d:lp_mean > 1.142 keep the S10 call, logged as
+  skipped_corrupt. Patched tail tested locally on our feature CSVs (scratchpad p82/skiptest_run.py): 22 of 22 expected
+  rows skipped, kept at S10, parquet written. Pushed 03:40 UTC for its commit run (~440 s GPU; GPU 65,115 / 75,600 s).
+  Candidate #136, to be sent after #135 scores (one by one).
+- 2026-11-23 03:47 UTC: ntl-f716-p320cl-fr v1 commit COMPLETE (361 s) and verified (verify_commit.py OK on a fresh pull: code = build,
+  FAST_COMMIT path, 3-row parquet, no traceback). The log shows the V1 checks (binary, 6 + 19 segments, GPU smoke test)
+  and our skip line (d:lp_mean > 1.1418), so the anchor assert passed. GPU 65,476 / 75,600 s. Waiting for #135's score
+  before submitting it as #136.
+- 2026-11-23 03:48 UTC: slot-aware cleaning (scratchpad p82/slot_aware.py; decode slot = run position mod 8, known in the stage too). Slots
+  0-2 hold 36 of the 107 texts with z in (2, 4] (37.6% of texts), so the mild tail is barely slot-related. Lower K in
+  slots 0-2 (2.5 / 3 for training, 3 / 4 for skipping), K 3 everywhere, or slot 0 at K 2: all at or below the current
+  rule (train K 4, skip K 6) on every split (e.g. lo2.5 +0.0048 / +0.0034 / +0.0041 / +0.0015 vs +0.0048 / +0.0037 /
+  +0.0037 / +0.0019). Kept the current rule.
+- 2026-11-23 03:49 UTC: publish_f716.py gained the ntl-f716-p320cl-fr variant (title "{score} | GLM-5.3 Corrupted-Rows Fix + 320
+  Tokens"): a short note in the summary, the skip cell in "What changed", a "GLM-5.3's corrupted rows" section (scaler
+  comparison, the per-run slot table, why it follows the batch), and the evidence table against his-level
+  (exp073). Dry run on the committed notebook OK (36 cells, scored code = build); output trashed. Used only if #136
+  scores above the Code-tab top.
+- 2026-11-23 03:50 UTC: clean 320 head, C x W (scratchpad p82/clean_c.py, vs his-level, 4 splits): C 0.05 / 1.5x (the build)
+  +0.0048 / +0.0037 / +0.0037 / +0.0019 is the best or tied on every split; C 0.02 or 0.1 and W 1.25 or 2 are
+  0.0005-0.002 lower on average. No change to ntl-f716-p320cl-fr.
+- 2026-11-23 07:28 UTC: #135 (ntl-f716-p320-fr, all-rows 320 head + return) scored **0.716**: level with the 0.716 it forks and below
+  its return copies (0.717-0.719). exp073 put this head 0.000-0.003 below a head at his member's corruption level, so
+  the board agrees with the corruption account (and with #134's 0.714). Submitted ntl-f716-p320cl-fr v1 as #136 at
+  07:27 UTC (sub 58766459) after a fresh verify_commit.py OK. If the clean head's +0.004-0.005 out of fold
+  carries over, it reads about 0.720-0.721.
+- 2026-11-23 07:37 UTC: Code tab / LB: ranjeet258's "Name That LLM | Sibling Odds" (updated 22:22 UTC 11-22) sorts first; team RanJeet Gupta
+  0.720 (last submission 22:32 UTC). **Publish bar now > 0.720.** It is the 0.716 with his member unchanged, the stage's
+  post log-probs saved, dennis6886's guarded return, and "sibling odds" in lumibee's post-processing: within claude /
+  gpt / gemini, the residual gets 0.55 x the stage's centred change in log-odds (clipped +-3), and where the residual's
+  top two are within 0.8 nats the adjusted same-family winner is taken.
+- 2026-11-23 07:37 UTC: **exp074** (experiments/exp074_sibling_odds.py, outputs/exp074/run.log): the whole post-processing replayed out of
+  fold (lumibee's residual transcribed and fitted on the other folds, the GLM / Fable-return mask, the three typography
+  invariants), stand-in stack, 30%, 1.5x, 4 fold splits.
+  - Sibling odds on #136: 0.55 / 0.8 +0.0000 / +0.0004 / +0.0000 / -0.0011, bootstrap -0.0000 [-0.0022, +0.0019];
+    test-like draws -0.0010 (k2) / -0.0004 (mix). Strength 0.3 +0.0004 everywhere (7-11 moves); 1.0 -0.0004 to -0.0019.
+  - Sibling odds on the 0.719 line (his-level head + guard): +0.0011 / +0.0007 / 0 / -0.0007, the size of its +0.001 on
+    the board. Not a lever.
+  - #136's pipeline vs the 0.719 line, both with the full post-processing: +0.0063 / +0.0045 / +0.0052 / +0.0037,
+    bootstrap +0.0063 [+0.0023, +0.0101]; draws +0.0066 / +0.0067 (ahead in 82-83%). The guard on the clean head:
+    -0.0004 to -0.0011 vs the unguarded return.
+- 2026-11-23 07:37 UTC: clean-data head variants (scratchpad p83/clean_heads.py) vs the clean 320 LR, 4 splits: 160 + 320 features in one LR
+  -0.0007 / -0.0019 / -0.0011 / 0; LR + exp050's GBM at 0.5 -0.0019 to -0.0052 (0.3: -0.0015 to -0.0022); 160 and 320
+  LR heads averaged -0.0011 to +0.0004. The clean 320 LR stays.
+- 2026-11-23 07:39 UTC: selection-aware fits of the clean 320 head (scratchpad p83/sel_weight.py; the stand-in's top 30% by GLM mass holds
+  145 / 150 glm-5.3 and 150 / 150 glm-5.3-flash texts): weight 2x on the top 30% -0.0007 to 0, 4x -0.0011 to -0.0030; fit
+  only on the top 45% / 60% -0.0011 to +0.0007. Cover 0.25-0.50 with the clean head: exactly the 30% score on all 4
+  splits (the stand-in's GLM texts are all inside 25%). Nothing to add to #136; its publish page (publish_f716.py) now
+  also carries exp074's full post-processing comparison and ranjeet258's 0.720 in the LB table (dry run OK, trashed).
+- 2026-11-23 15:42 UTC: **#136 (ntl-f716-p320cl-fr) scored 0.718**: +0.002 on #135 (same code, all-rows head), the direction and about half
+  the size of exp073's out-of-fold gain; level with estopadilla's own member + return (copies 0.717-0.719), below
+  dennis6886's 0.719 and ranjeet258's 0.720. Not shared (bar > 0.720).
+- 2026-11-23 15:42 UTC: follow-ups (scratchpad p83; exp074's full post-processing, 4 splits, vs #136's pipeline):
+  - the K 6 skip on the his-level 160 member under the 0.720's recipe (guard + sibling odds): +0.0000 on all splits
+    (6 texts in the top 30%), draws +0.0002 / +0.0003: "0.720 + skip" would be a resubmission (p83/his_skip.py).
+  - estopadilla's shipped member applied to our run's features (in-sample for him): -0.0026 to -0.0034; averaged with
+    our clean 160 head -0.0008 to -0.0030, with our clean 320 head -0.0004 (p83/his_avg.py). No ensemble lever.
+  - our train runs use the stage's decode settings (seq-batch 8, f32 state, no pack, the user turn spliced in by a
+    second tokenize call, as run_pipeline does): no train/test mismatch on our side.
+  - So the same-run OOF ranks our clean head well above his member, and the board puts them level. Next: a
+    cross-run check (heads fitted on one GLM-5.3 run, scored on another) on exp051's two old-prefix 160 runs.
+- 2026-11-23 15:43 UTC: cross-run check (scratchpad p83/cross_run.py, cross_run.log): old-prefix GLM-5.3 at 160 tokens, run A = exp051 (input
+  order), run B = exp051/s1 (shuffled: new decode neighbours), Flash = exp051's; heads fitted on one run's other folds,
+  scored on the same run (within) or the other (cross, like the hidden test). 13 K 4 rows in each run, none shared.
+  - clean vs dirty (+ skip): within +0.0012 (A) / +0.0011 (B); cross +0.0008 (A->B) / +0.0005 (B->A). The cleaning
+    gain halves across runs: the same ratio as #136 on the board (+0.002) against exp073 (+0.004-0.005).
+  - cross runs are not worse than within overall (clean A->B minus A->A +0.0008): no general same-run optimism.
+  - fitting on both runs vs one (clean, + skip): -0.0005 / -0.0006. A second GLM-5.3 train run is not worth GPU.
+  - Reading: the cleaning is real but small on the board (~+0.002); the his-level reference in exp073/074 was too
+    weak, since his own member + return reads the same as our clean head (0.717-0.719 vs 0.718).
+- 2026-11-23 16:08 UTC: public lines since the 0.720 (LB CSV now: 44 teams at 0.720, 158 at 0.719, the public 0.720 code's band):
+  lightningv08's newest = Sibling Odds + 12% Qwen3.8-27B NF4 (their 3% version 0.716; team best 0.717); goodpjw2008 v3 =
+  dennis6886 + keep every stage move off GLM (+0.0019 on their replay; team best 0.718); rosswade's stage-everywhere
+  0.718; mathleteutd's guard-for-every-model 0.716. No public change lifts the 0.720 line.
+  - estopadilla/ntl-glm-likelihood-train's output holds only the segment-runner binaries and bench_seconds.json (no
+    per-text train features), so his member cannot be refitted clean. Download trashed.
+  - Per-class recall after #136's pipeline (stand-in, p83/per_class.py): glm-5.3 0.287 -> 0.753, glm-5.3-flash 0.400 ->
+    0.760, claude-fable-5 0.490 -> 0.510; the largest errors left are outside the stage's reach: gemini-3.7 vs 3.8-flash
+    (47 each way), the gpt-5.6 trio, kimi-k3 -> gpt-5.5 (22).
+  - Mirror guard (p83/fable_in.py): the stage's 42-46 moves from a stack-Fable call into GLM are 72% right (3-5 are
+    Fable); blocking those with a GLM lead under 0.25 / 0.5 / 1.0 costs 0 to -0.0007 / -0.0018 to -0.0026 / -0.007.
+    Not a lever.
+  - Status: no candidate with a real expected gain over the public 0.720 (the GLM stage and post-processing are at
+    their optimum on every check above; the remaining errors are stack territory). No submission sent after #136.

@@ -2385,3 +2385,26 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   (+0.0008 / -0.0001) allowed. Board 11:10 UTC: Code tab still led by the queue ramp (0.730) and jnliang's V90 (0.730,
   private input); new: areebbb "0.729 | The Model Lineup" (team 0.729), flexonafft "Kiro Reproduction + Residual after
   GLM", mizeroluckygall "PB115 Queue Calibration".
+- 2026-11-27 11:14 UTC: areebbb's "0.729 | The Model Lineup" (lightningv08 V52 + hybrid alpha 0.45, cover 0.40) reports a one-change board
+  pair on V52: cover 0.30 -> 0.40 at alpha 0.25 = 0.724 -> 0.724, because only ~22% of the test fits the stage's time
+  (fixed 1,350 + 1,820 s + ~0.031 s per token, ~2.1 h after the stack), so the cap never binds. If that holds on the 0.727
+  line too, the queue ramp's 30-40% band never switches on (the 0.730 = alpha 0.50 flat, 0.728 elsewhere: draws of
+  one config, mean ~0.729) and #141's 50% cap changed nothing (0.729 = another draw). Their other pairs: alpha 0.25 ->
+  0.35 +0.004; 0.35 -> 0.45 +0.001 twice (noise level); GSQ 3.5% -> 4.0% -0.005 twice. dennis6886 now tests alpha
+  0.55 -> 0.65 on the queue ramp. exp084 started (experiments/exp084_pb115_seed_draws.py): the PB-115 head's own draw
+  (LightGBM seed triplets, a 15-seed mean, refits on a random 99% of train like #139's) through the queue-ramp replay at
+  cover 0.40 and 0.22. PB-115 train features copied to outputs/pb115_lumibee (scratchpad copy ages out).
+- 2026-11-27 11:47 UTC: **exp084 (PB-115 head draws) = no lever** (outputs/exp084/run.log). Through the queue-ramp replay, 4 splits:
+  - LightGBM seed triplets: sd within a split 0.0004-0.0005, spread 0.0010-0.0013; they change 2-8 of 2,699 final calls.
+  - 15-seed mean vs the triplet mean: +0.0000 / +0.0001 (2 of 4 splits > 0 in every setup and cover).
+  - refits on a random 99% of the train rows (#139's size): |d| 0.0008-0.0010 vs the stage's triplet, mean -0.0002 to +0.0008.
+  So the head's own draw is a small noise source and can't explain #139 / #140's -0.005 (as the earlier drift checks
+  found, the board rejected that change, or its draw was bad). More seeds would not move the expected score.
+  The replay prefers the 0.40 cover to 0.22 (+0.0018 on split 0), but the board never confirmed extra cover from time.
+  exp085 (flexonafft's close-call queue, experiments/exp085_close_call_queue.py) started after it.
+- 2026-11-27 12:18 UTC: **exp085 (flexonafft's close-call queue) = no lever** (outputs/exp085/run.log). Same token budget as the
+  mass queue, queue ramp on the new positions; 4-split means vs the mass queue, lumi->ours / A->B:
+  cover 0.15 -0.0008 / -0.0016 (0/4 both); 0.22 -0.0004 (0/4) / +0.0010 (4/4); 0.30 +0.0004 / +0.0000; 0.40 -0.0001 /
+  +0.0001. Test-like draws at 0.22: -0.0002 to -0.0006 in all four. The two setups disagree in sign at 22% and both lose
+  at 15%; mass x sqrt(closeness) reads the same. As exp051 (11-14) found for other selection rules, the queue is
+  saturated: the extra close calls are rows the stage rarely fixes.

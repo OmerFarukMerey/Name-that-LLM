@@ -2354,3 +2354,14 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   quota refresh (~1 h left, pay-to-scale on). #140 (same patch + cover 0.50) decides it: ~0.720 again = the patch breaks
   the hidden run; ~0.727 = #139 was run noise. Board: mathleteutd team 0.730 (19:40 11-26), Code tab sorted by score now
   opens with mathleteutd's "GLM Queue Ramp from Alpha 0.50" (19:38) and jnliang's V90 above the 0.727: bar ~0.730.
+- 2026-11-27 03:18 UTC: #140 (ntl-lv727cs-c50: #139 + cover 0.50) scored **0.721**. lightningv08's new notes (V7, 11-27 00:38) say the
+  config we forked (GSQ 3.5%, hybrid alpha 0.40) scored **0.726**; the "0.727" was GSQ 3.25% with alpha 0.35; 3.5% / 0.35
+  scored 0.724. So the line moves 0.002-0.003 between near-identical runs, but our two runs with clean + skip came in at
+  0.720 / 0.721, both 0.005-0.006 under. Two runs that low by chance alone is unlikely. Arithmetic says the patch can only
+  do this if it skips far more than the ~1% of covered texts it skipped in our train runs, or if the hidden run's GLM-5.3 pass
+  shows no slot corruption, in which case the skipped texts are genuine high-d texts that the head rightly took out of GLM.
+  Either way the board says no. **Decision: drop clean + skip on the PB-115 line** (it stays measured +0.002 only on the
+  0.716 prefix-head line, #136). cover 0.50 vs 0.40 on the board: +0.001 (one pair, same direction as exp081).
+  Board: Code-tab top = mathleteutd "GLM Queue Ramp from Alpha 0.50" (dennis6886's queue calibration: hybrid alpha 0.50 on
+  the first 30% of the GLM queue, ramping +0.10 to 0.60 over queue 30-40%; GSQ 3.25%), mathleteutd team 0.730. Board alpha
+  trail per mathleteutd: 0.20 / 0.35 / 0.40 / 0.50 = 0.724 / 0.725 / 0.727 / 0.728; flat 0.60 sorts below the 0.727.

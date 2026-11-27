@@ -2365,3 +2365,23 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   Board: Code-tab top = mathleteutd "GLM Queue Ramp from Alpha 0.50" (dennis6886's queue calibration: hybrid alpha 0.50 on
   the first 30% of the GLM queue, ramping +0.10 to 0.60 over queue 30-40%; GSQ 3.25%), mathleteutd team 0.730. Board alpha
   trail per mathleteutd: 0.20 / 0.35 / 0.40 / 0.50 = 0.724 / 0.725 / 0.727 / 0.728; flat 0.60 sorts below the 0.727.
+- 2026-11-27 03:25 UTC: exp083 (experiments/exp083_queue_ramp_cover.py; outputs/exp083/run.log): the Code-tab top (queue ramp alpha 0.50
+  -> 0.60, PB-115 fit on every row, no skip) replayed. 4-split means vs ramp.50 c.40, lumi->ours / A->B: ramp.50 c.50
+  +0.0008 / -0.0001, c.60 +0.0006 / +0.0001; draws for c.50 +0.0005 / +0.0002 / +0.0003 / +0.0001 (> 0 in 16-25%, the rest
+  mostly ties). The replay does not reproduce the board's alpha trail (flat 0.40 +0.0003 / +0.0010 vs the ramp; flat 0.60
+  +0.0014 / -0.0001), so alpha stays a board-only knob here. Cover 0.50 has now come out the same way three times (exp081
+  4/4 splits lumi->ours, exp083, board #139 -> #140 +0.001): built ntl-qr-c50 (build_qr730.py: upstream byte for byte
+  except '--max-cover' 0.40 -> 0.50, code sha e16fa265) and pushed 03:25 UTC (GPU 71,777 / 75,600 s before the push).
+- 2026-11-27 03:27 UTC: #141 ntl-qr-c50 submitted (sub 58979442; commit verified: code == build, stage == build, 36 inputs attached, 3 rows).
+  Publish only if it scores above the Code-tab top at score time.
+- 2026-11-27 03:29 UTC: Code tab #2 by score, jnliang's "NTL V90 Locked V1 Warm Soup" (team qianzhang 0.730), is a different line: the old
+  0.684 stack plus estopadilla's user160 V1 member, sibling residual and typography, with "warm-start model soup" weights
+  swapped in for the q8v5 / q14v5 LoRAs, the native_q8 folds and the 27B e152 / e162 adapters. Those weights come from
+  jnliang/ntl-hc-v90-warm-soup, which is **private** (GetDataset 403, missing from the kernel's listed inputs), so the soup
+  can't be grafted onto the queue ramp. publish_qr730.py written (dry run OK, placeholder score) in case #141 beats the top.
+- 2026-11-27 11:10 UTC: **#141 ntl-qr-c50 = 0.729** (the queue ramp at cover 0.50; the queue ramp itself 0.730). Our team best is now
+  0.729 (rank 98), not above the Code-tab top (0.730), so not shared. Cover 0.40 -> 0.50 on the board: +0.001 on the
+  0.727 + fix line (#139 -> #140), -0.001 here; with 0.001-0.003 run noise that's a null lever, as the small replay gains
+  (+0.0008 / -0.0001) allowed. Board 11:10 UTC: Code tab still led by the queue ramp (0.730) and jnliang's V90 (0.730,
+  private input); new: areebbb "0.729 | The Model Lineup" (team 0.729), flexonafft "Kiro Reproduction + Residual after
+  GLM", mizeroluckygall "PB115 Queue Calibration".

@@ -1,0 +1,29 @@
+{
+  "id": "omerfarukmerey/ntl-k3check",
+  "title": "ntl-k3check",
+  "code_file": "ntl-k3check.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "xerneas/kimik3-q1-ntl-segs-a",
+    "xerneas/kimik3-q1-ntl-segs-b",
+    "xerneas/kimik3-q1-ntl-segs-c",
+    "lightningv08/ntl-olmo2-native24-final-inference-assets"
+  ],
+  "competition_sources": [
+    "name-that-llm"
+  ],
+  "kernel_sources": [
+    "omerfarukmerey/ntl-k3bin"
+  ],
+  "model_sources": [
+    "qwen-lm/qwen-3/Transformers/4b-base/1"
+  ],
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:fc720c15545eb096a510e1f085b17fc118387a007599424d953a4f327b71cacf",
+  "machine_shape": "NvidiaTeslaT4",
+  "keywords": []
+}

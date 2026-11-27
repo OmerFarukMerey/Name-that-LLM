@@ -1,0 +1,19 @@
+{
+  "id": "omerfarukmerey/ntl-k3bin",
+  "title": "ntl-k3bin",
+  "code_file": "ntl-k3bin.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "xerneas/kimik3-q1-ntl-segs-a"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": [],
+  "docker_image": "gcr.io/kaggle-private-byod/python@sha256:fc720c15545eb096a510e1f085b17fc118387a007599424d953a4f327b71cacf",
+  "keywords": []
+}

@@ -1,0 +1,20 @@
+{
+  "id": "omerfarukmerey/ntl-ioprobe",
+  "title": "ntl-ioprobe",
+  "code_file": "ntl-ioprobe.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "xerneas/kimik3-q1-ntl-segs-a",
+    "xerneas/kimik3-q1-ntl-segs-b",
+    "xerneas/kimik3-q1-ntl-segs-c"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": [],
+  "keywords": []
+}

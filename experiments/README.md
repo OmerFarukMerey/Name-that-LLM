@@ -2051,3 +2051,306 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
     Not a lever.
   - Status: no candidate with a real expected gain over the public 0.720 (the GLM stage and post-processing are at
     their optimum on every check above; the remaining errors are stack territory). No submission sent after #136.
+- 2026-11-23 17:13 UTC: **exp075** (experiments/exp075_prompt_distinct.py, outputs/exp075/run.log): one label per prompt after the whole
+  pipeline. Texts linked by word TF-IDF cosine > tau; inside a linked component of 2-6, texts sharing a label are
+  re-assigned jointly over their top-4 labels by T' x post when that costs < delta. Test-like draws, 300 each:
+  - true prompt groups: +0.0051 / +0.0063 (k2 / mix) on #136, +0.0054 / +0.0066 on the 0.720 recipe.
+  - tau 0.20, delta 3 (TF-IDF fitted on all train): +0.0033 / +0.0046 clean, +0.0027 / +0.0041 with 3% of texts given
+    a random false link, +0.0016 / +0.0022 with 10%; the 0.720 recipe the same. Fixes are mostly claude / gpt /
+    gemini (not the GLM pair), so it would add to the stage.
+  - Built (not pushed): kaggle/nlm/build_so720.py -> ntl-so720-pd = ranjeet258's Sibling Odds V1 (its only version,
+    the 0.720) + so720_src/prompt_distinct.py called at the end of the last cell (try/except) + a commit smoke test.
+    The module equals exp075 on 40 draws (links and labels); the injected call runs on stubs in both stage branches.
+  - **Rejected.** The link threshold does not carry to the test: with TF-IDF fitted on train + a test-like set (test
+    prompts are not in train, 1-3 answers each), the pool's single-source prompt sets (nlm_pool_v5 'pt', 2,000 keys,
+    ~3,850 texts; 'seyit' + 'drjcfmd') give pair precision 0.68 / 0.55 at 0.20 and ~0.9 only at 0.40 (recall ~0.33);
+    the false links are near-duplicate topics, which a 2,000-prompt test may well have (scratchpad
+    p83/link_regime*.py). On the board, grouping tricks were flat or negative for two teams (docs/competition.md)
+    and our #110 cap lost 0.003; only dhrubangtalukdar's no-stage cap gained. Not submitted.
+- 2026-11-23 21:35 UTC: Code tab / LB (the user said "continue your work" at ~21:20 UTC): zayd88903's "0.721 | Name That LLM" and
+  areebbb's "0.720 | Preserve GLM-to-Fable Corrections" are code-identical to ranjeet258's Sibling Odds V1 (code-cell
+  diff empty); the LB CSV (21:21) has zayd88903 at 0.721, so that code scores 0.719-0.721 (21 teams at 0.721). Bar for
+  sharing: > 0.721. Other new public variants: jiaobinliu's candidate margin (sibling-odds margin on the two candidates),
+  mathleteutd's post-GLM typography (GLM winners keep post-stage probabilities in the vetoes), goodpjw2008's v3 (known,
+  0.718), alexchilton's 0.719 (= dennis6886), asteriospanoras' error map (analysis only).
+- 2026-11-23 21:35 UTC: **exp076** (experiments/exp076_kimi_k3_stage.py, outputs/exp076/run.log): a **Kimi-K3 likelihood stage**.
+  - Data: teddybrown414/kimi-k3-likelihood-name-that-llm (11-23): per-token Kimi-K3 scores of 1,934 train texts
+    (UD-Q1_0 in xerneas' 23 ntl-segrun segments, 434 GiB; empty user turn + empty think channel; 192 tokens; ~12.7 s
+    per text on 2x T4). All 150 kimi-k3 texts, the rest random. Kimi K3 licence: modified MIT (fine for this use).
+  - Raw K3 lp_mean does not find kimi-k3 (AUC 0.454, as his notebook says), but lp_mean minus Qwen3-4B-Base does:
+    AUC 0.839 kimi vs rest, 0.731 kimi vs gpt-5.5 (exp054's Kimi-Linear / Qwen3.8-27B through the same contrast:
+    0.72 / 0.74, the generic chat-model effect). Scratchpad p84/k3/k3_oof.log (exp054's protocol on K3: best +0.0108
+    [+0.0058,+0.0166]) and k3_sets.log (cuts: 160 ~ 128 > 96; q4b contrast carries most, q38 adds ~0.002, Flash ~0).
+  - Full 0.720 recipe (his-level head + guard + sibling odds + residual + typography), K3 head (exp054 columns at
+    160 tokens + contrasts, LR / LR+GBM mix, OOF by prompt on the scored rows) added as zl + W/T' ll before the
+    recipe on rows outside the GLM top 30% with P(kimi) > t (unbiased on the scored subset: kimi complete, others
+    random). P > 0.05 = 11.5% of rows (66% of kimi texts), P > 0.10 = 7.0% (62%). k3+d(q4b,q38) LR+GBM, W 1:
+    t 0.05 +0.0074 [+0.0030,+0.0122] / +0.0085 / +0.0084 / +0.0065 (4 fold seeds); t 0.10 +0.0063 [+0.0027,+0.0104]
+    / +0.0065 / +0.0075 / +0.0060. k3+d(q4b) alone: +0.005-0.007 (t 0.05), +0.004-0.005 (t 0.10). kimi recall
+    0.44 -> 0.53-0.55. The first lever of this size since the GLM stage; it fixes kimi-k3, which the GLM stage does
+    not touch.
+  - Cost: ~1,700 s fixed (weights + state IO) + ~9 s per text at 160 tokens (his two chunks) -> ~70 min for ~280
+    texts (7%); GSQ off frees ~55 min (GSQ 3% is no lever: 0.689-0.693 runs, 11-14). Next: our own K3 ntl-segrun
+    build, a parity check of test-time scores against his train scores on a few texts, then a time-boxed stage in
+    a Sibling Odds V1 fork.
+- 2026-11-23 21:48 UTC: exp076 build-out (nothing submitted yet):
+  - kaggle/glmll/build_k3bin.py -> **ntl-k3bin** pushed 21:37 (CPU session, internet on, the 0.720's docker image fc720c,
+    no GPU quota): teddybrown414's build recipe (unsloth llama.cpp dsv41-mxfp8-pin pinned before 11-23 + xerneas'
+    ntl-kimi-k3-segrun.patch + his NTL_OT1 option, sm_75, static ggml, cudart/cublas copied). The patch touches model
+    code and the ntl-segrun tool only (no network or exec calls).
+  - kaggle/nlm/k3_src/k3_stage.py: the stage module (K3 scoring through ntl-segrun with a deadline and his segment-time
+    profile, longest-first packing as his run; Qwen3-4B-Base = ntl-refll's code; Qwen3.8-27B NF4 = ntl-q38ll's code;
+    features = the GLM stage's one(); head = exp050's LR C 0.05 + HistGBM mixed 0.5, fitted in the notebook on
+    outputs/exp076/k3_head_train.npz; candidates / apply = exp076). Unit check (scratchpad p84/k3/k3_unit.py): design
+    == exported matrix, apply == exp076, heads fit.
+  - kaggle/glmll/build_k3check.py -> ntl-k3check (built, not pushed; ~45 min GPU): the module's GPU path on 64 scored
+    train texts (30 kimi), for parity with his scores, the decode noise and the per-text cost.
+  - kaggle/nlm/build_k3so.py -> ntl-k3so (built with a dummy sha, not pushed): Sibling Odds V1 + GSQ off + 4 cells before
+    the V1 stage (module, head matrix base64, the stage, a commit smoke test). The stage keeps for V1 the time V1's
+    own estimate needs for 20% of the test (+ reserve + 5 min), scores at most 400 texts (P(kimi) > 0.05 outside V1's
+    queue, most kimi first; disk cap), and on any failure leaves FINAL_LOGITS and the stack's submission untouched.
+    Qwen3-4B-Base is already attached upstream; the GLM setup picks its binary by sha256, so ours cannot collide.
+    End-to-end stub run of the cell (scratchpad p84/k3/stage_stub.py: 700 scored train texts as the test, GPU calls
+    replaced by the train-time scores): applied at stack end 5.6 / 6.6 h, skipped at 7.2 h; new rows == an
+    independent recomputation, other rows and the file label order untouched, submission == argmax.
+  - Budget: with V1's (pessimistic) cost constants, keeping 20% for V1 on a ~4,000-text test leaves K3 the time until
+    ~6.55 h; if the stack (GSQ off) ends at 5.1-5.8 h that is ~40-80 min -> ~60-300 texts at the assumed 1,800 s fixed
+    + 9.5 s per text (to be measured by ntl-k3check).
+- 2026-11-23 22:28 UTC: exp076 budget and design B:
+  - ntl-k3bin COMPLETE (2,529 s, CPU): CUDA 13.0 in the 0.720's image, the fork's head ce078ec (11-19, no commits
+    since: the same source his 11-22 build used), patch with fuzz 3; ntl-segrun sha 5324789a. ntl-k3check v1 failed in
+    10 s (/kaggle/temp missing in a fresh session; fixed); v2 running since 22:23.
+  - The 0.720's page: "After the stack it has about 2.1 h" (stack ends ~6.7 h with GSQ). goodpjw2008's three timing
+    points show V1's cost constants reproduce one run (160k rows) and overestimate the others, so V1 plans ~18% on
+    2.1 h and usually ends early. With "K3 before V1, keep V1's estimate for 20%" K3 would get only ~40 min.
+  - **Design B** (build_k3so.py rewritten): GSQ off; V1 capped at --max-cover 0.20; the K3 stage runs after V1 on the
+    time left before 8.75 h, on rows outside V1's queue that V1 did not read, and rewrites FINAL_LOGITS, V1's
+    prefix-votes and the submission on its rows (the apex cell's argmax(votes) == submission assertion holds; stub
+    run p84/k3/stage_stub.py: applied with V1 applied or in fallback, shrinks at 8.0 h, skips at 8.6 h).
+  - OOF gain vs the share of rows K3 reads (outputs/exp076/small_n.log, k3+d(q4b,q38) LR+GBM W 1): 11.5% +0.0074,
+    7.0% +0.0063, 5.4% +0.0038-0.0048, 4.3% +0.0022-0.0025, 3.2% +0.0009-0.0012, 2.3% 0. Expected K3 window after V1:
+    ~50-80 min -> ~95-285 texts (2.4-7%).
+  - GLM cover on the stand-in, 0.720 recipe, 4 seeds (p84/k3/glm_cover.py), vs 0.20: 0.15 -0.0052 to -0.0070, 0.18
+    -0.0007 to 0, 0.25 +0.0011 to +0.0019, 0.30 +0.0018 to +0.0030. The board did not confirm extra GLM cover
+    (goodpjw2008's clock refit, ~24% cover, 0.718 twice on the 0.719; our 11-21 0.20 vs 0.15 -0.005), so the stand-in
+    overrates marginal stage reads (test features are noisier); the same may hold for K3.
+- 2026-11-23 22:52 UTC: **ntl-k3check v2** (1,564 s of GPU; GPU now 70,087 / 75,600 s until 11-28):
+  - Qwen3-4B-Base: 64 texts in 57 s incl. load (rc 0).
+  - Qwen3.8-27B NF4: still loading weights at 15 min (76% of 1,184 tensors): timed out.
+  - Kimi-K3: tokenize OK (9,281 rows, prefix 27 tokens, 56 tensors planned onto GPU 1); segment 1 (seg00, 17.5 GB)
+    56 s, segment 2 (seg01, 20 GB) 504 s (~40 MB/s from the input mount). The deadline guard then projected ~16,500 s
+    for the remaining 21 segments and stopped (as designed).
+  - The scoring runs' own I/O: V1 streams 396 GB (GLM-5.3 278 GB + Flash 118 GB) and its measured fixed costs
+    (~3,170 s, 0.716 rehearsal ~2,965 s for both models) mean ~125-200 MB/s. K3 streams 466 GB, so 40-60 min of I/O
+    before any compute even at that rate, and hours at this session's rate.
+  - **Verdict: the K3 stage does not fit the 9 h budget of the 0.720 line.** The stack takes ~6.7 h (~5.8 h with GSQ off)
+    and V1 ~1.6-2.1 h for ~20%, leaving K3 50-80 min, which its weight streaming alone uses up: ~0-150 texts (OOF
+    +0.000-0.002 at <=4% of rows). The signal is real (+0.006-0.009 OOF at 7-11% of rows) but would need ~1.5-2 h,
+    i.e. cutting stack members whose value cannot be measured offline. Nothing pushed for scoring, nothing submitted.
+    Kept: build_k3bin.py, build_k3check.py, build_k3so.py, k3_src/k3_stage.py, exp076 (export / noise modes).
+- 2026-11-24 10:16 UTC: user asked why there is no Kimi-K3 submission (answered: the 9 h budget; the fork can be submitted, but K3 would
+  read ~0-150 texts, so it is expected in the 0.720's band). Added a guard to the stage (k3_stage.plausible): on every
+  design column >= 80% of the scored texts must lie in the train rows' [q01, q99] range, else the stage skips (random
+  train texts: worst column 0.97; the 150 kimi texts alone 0.89; lp_mean shifted 1.5 nats: 0.39). ntl-k3so rebuilt
+  (code sha 5a21f0a6), stub run still consistent. Built, not pushed; waiting for the user's call.
+- 2026-11-24 10:20 UTC: **user: "I want you to submit it"** (the K3 fork). First push refused: "The kernel source must be less than 1
+  megabytes" (the upstream alone is 1.02 MB, 640 KB of it two documentation cells with embedded images; ours 2.2 MB).
+  build_k3so.py now replaces markdown cells over 20,000 characters by a one-line note (code untouched) and ships the head
+  matrix compact (x = x_q38 as float32, x_q4b = its first 32 columns; k3_stage.load_head_matrix reads both formats):
+  697 KB. float32 fits are a different GBM draw (in-sample argmax agreement 93%) but the same OOF gain (exp076 noise
+  mode with EXP076_F32=1, zero gaps: k3+d(q4b,q38) +0.0075 / +0.0059 / +0.0035 at t 0.05 / 0.10 / 0.15 vs float64
+  +0.0074 / +0.0063 / +0.0038; k3+d(q4b) identical). Unit and stub runs pass on the compact file.
+- 2026-11-24 14:53 UTC: **ntl-k3so v1 commit ERROR** (queued 10:20-~14:40 UTC, ran 565 s). Everything up to our cells passed: prefit
+  core smoke, V1 checks (binary sha256, 6 + 19 GLM segments, GPU smoke), 23 K3 segments mounted (434.5 GiB). The K3 smoke
+  cell then raised KeyError 'x_q4b is not a file in the archive': it still read the head file's old keys, which the compact
+  1 MB-limit file replaced by x (the stage itself goes through k3_stage.load_head_matrix, so a scoring run would not have
+  hit this). Fixed (smoke reads via load_head_matrix; code sha f5387a6f) and added p84/k3/smoke_local.py, which runs the
+  built settings, stage-definition and smoke cells locally with stubs for the Kaggle-only parts: it reproduces v1's
+  KeyError and passes on the fix. v2 pushed 14:53 (GPU 70,653 / 75,600 s before it). Nothing submitted yet.
+- 2026-11-24 15:05 UTC: **#137 ntl-k3so v2 submitted** (sub 58836063). v2 commit COMPLETE 15:05 (queued ~10 min this time): verify_commit.py
+  OK (pulled code = build f5387a6f, FAST_COMMIT, no traceback, 3 rows), V1 checks OK, K3 smoke test OK. Expected in the
+  0.720's band; a score above 0.721 would be shared per the user's rule after rechecking the Code tab and the LB CSV.
+- 2026-11-24 23:13 UTC: **#137 ntl-k3so v2 scored 0.719** (sub 58836063): inside the 0.720's identical-code band (0.719-0.721), as
+  expected from the budget (K3 reads at most ~150 texts after V1; exp076's gain needs 7-11% of rows). Whether the stage
+  applied is unknown (scoring-run outputs are hidden). Not shared (bar > 0.721). K3 stays a dead end on this budget unless
+  ~1.5-2 h is cut from the stack first (memory kimi-k3-stage).
+- 2026-11-24 23:19 UTC: **exp077** (experiments/exp077_tokenizer_fingerprint.py, outputs/exp077_run.log): tokenizer fingerprints. Token
+  counts of each train text under six public tokenizers (Kimi-K3 tiktoken, GLM-5.3, Qwen3, Qwen3.8, Gemma 4 = Gemini's
+  family, gpt-oss o200k), centred log counts + log chars, LR, grouped CV. Family signal only: Gemini texts compress
+  ~2.5 points better under Gemma's tokenizer (one-vs-rest AUC 0.68-0.79 for the four Gemini classes), everything else
+  0.51-0.67; 18-class BA 0.093 (chance 0.056). The stack's confusions are at chance: kimi-k3 vs gpt-5.5 0.542 (Kimi's
+  own tokenizer is *less* efficient on kimi-k3 text), gemini-3.7 vs 3.8-flash 0.563, gpt-5.6 trio 0.43-0.52, glm pair
+  0.463. **Dropped** (the stack already separates families). Tokenizer files: public HF repos, scratchpad p85.
+- 2026-11-24 23:28 UTC: **exp078** (experiments/exp078_pb115_hybrid.py, outputs/exp078/run.log): lumibee's v66 GLM-stage changes (team
+  0.721) on exp074's replay of the 0.720 (his 160 member at his corruption level, guard, sibling odds, residual,
+  typography; our prefix runs at 160 tokens, saved to outputs/glm_runs/ from the auto-cleaned scratchpad). PB-115 =
+  his 54 + 61 token-aligned features (v1_token_features.py transcribed: high/low-entropy, head/tail, paired per-token
+  Flash - GLM-5.3 differences), 55% LR18 + 45% 3-seed LightGBM18, and the hybrid update (0.75 W/T' ll18 + 0.25 1.2/T3 m3,
+  m3 = the GLM pair's log-odds against the 16 others, from a direct 3-class LR + LGB head). vs the 0.720 replay:
+  - 4 fold splits: v66 as shipped (pb115 +h25d) +0.0007 / -0.0015 / +0.0011 / +0.0015 (bootstrap +0.0008 [-0.0044,
+    +0.0060]); PB-115 18-class only +0.0008 / -0.0015 / -0.0003 / -0.0011; the hybrid on his head +0.0007 / +0.0015 /
+    +0.0007 / 0; the pure marginal update -0.0023 to -0.0049; his head on all rows (no corruption matching) -0.002 to -0.004.
+  - test-like draws (exp072, 300 each): pb115 +h25d +0.0051 (k2) / +0.0055 (mix), ahead in 73%; pb115 alone +0.0039 /
+    +0.0044; hybrid on his head +0.0019 / +0.0014. Draws and splits disagree (they agreed for #136's head).
+  - Prior: exp050's LR + GBM head was +0.006 out of fold and +0.000-0.001 on the board (#108/#109/#114/#117). Cross-run
+    check (fit on one GLM-5.3 run, score another) running before anything is built.
+- 2026-11-24 23:45 UTC: exp078 cross-run checks (scratchpad p85/cross_pb115.py, lumi_cross.py; logs beside them):
+  - old-prefix GLM-5.3 runs A / B at 160 tokens (exp051), heads on all rows, the 0.720 replay: v66's head + hybrid vs his
+    recipe within +0.0034 (A) / +0.0018 (B), **cross +0.0020 (A->B) / +0.0025 (B->A)**, 14 / 16 split x run cells >= 0;
+    draws A->B +0.0028 / +0.0016. The hybrid on his own head: ~0 cross-run (+0.0001 / +0.0003), so the head carries it.
+  - v66 as deployed: lumibee's ntl-prefixb-full-115 (his own run; Flash identical to ours, corr 1.000; GLM-5.3 a separate
+    decode, d:lp_mean corr 0.961) fitted on the other folds, scored on our run: pb115 +h25d vs his recipe on his run
+    +0.0037 / +0.0015 / +0.0041 / +0.0034, draws +0.0073 / +0.0079 (ahead in 81-83%). Both heads on all rows there, which
+    flatters the challenger by ~0.003 (exp078: his recipe at his corruption level beats all rows by 0.002-0.004).
+  - Net expectation on the board: about +0.001-0.002 over the 0.720 code (band 0.719-0.721); lumibee's team 0.721 fits.
+- 2026-11-24 23:45 UTC: **ntl-sopb** (kaggle/nlm/build_sopb.py, code sha 4149face): ranjeet258's 0.720 + v66's GLM-stage head only (six
+  hunks verbatim from kaggle/nlm/upstream_lumibee_v66.ipynb, sha 8eff81b9: both input checks' slug, PB115_DIR, the v1_stage.py
+  source, v1_token_features.py, the stage command line with --post-logits / --pb115-dir / --train-csv / --hybrid-alpha
+  0.25, v66's commit smoke). Not ported: comp stack off, V1 cost constants, the broader Fable return, sibling odds removal.
+  nbdiff vs v66 = exactly those. The APEX cell reads prefix-votes only on status 'applied', which v66's stage writes just
+  before it. Docs trimmed for the 1 MB limit (322 KB). Pushed 23:45 for its commit (GPU 71,293 / 75,600 s before it).
+- 2026-11-24 23:55 UTC: **#138 ntl-sopb v1 submitted** (sub 58855151, 23:54 UTC 11-24, a leftover 11-24 slot). Commit COMPLETE 23:54 (queued
+  ~8 min): verify_commit.py OK (pulled code = build 4149face, FAST_COMMIT, no traceback, 3 rows), V1 checks OK, PB115_DIR
+  mounted at /kaggle/input/datasets/lumibee/ntl-prefixb-full-115, "PB115 0.719-base end-to-end smoke ok" (tp18 10.0, w18
+  0.150, tp3 5.24, w3 0.229). Expected 0.720-0.722; shared only if > 0.721 after the usual rechecks. Next while it scores:
+  v66's post-processing differences (broad return, no sibling odds) on the replay with this head (p85/post_v66.py).
+- 2026-11-25 00:02 UTC: v66's post-processing differences on the replay (scratchpad p85/post_v66.py, post_his.py; logs beside them), vs
+  guard + sibling odds (the 0.720 / #138), 4 splits, within our run (his-level heads) and cross (old-prefix A -> B):
+  - with #138's head (PB-115 + hybrid): broad return (every base-GLM text the stage moves off GLM keeps it) without sibling
+    odds +0.0045 within (+0.0026 to +0.0059) / +0.0042 cross (+0.0033 to +0.0052), draws +0.0030-0.0045 (ahead 67-76%);
+    broad + so +0.0033 / +0.0038; dropping so alone +0.0011 / +0.0004.
+  - with the 0.720's head: broad +0.0020 within / +0.0030 cross; broad + so +0.0022 / +0.0025; dropping so -0.0003 / +0.0005.
+  - **The board disagrees with the replay on returns**: goodpjw2008 v3 (dennis6886 + keep every stage move off GLM) team
+    best 0.718 vs the 0.719-0.720 it extends; mzishran's unguarded return 0.717 vs dennis6886's guard 0.719; and v66
+    (PB-115 + broad + no so, plus comp off and calibrated V1 costs) team best 0.721, where the replay predicts ~+0.006
+    over the 0.720. Likely cause: the stand-in stack (0.6465) is weaker than the real one, so reverting to its GLM calls
+    looks worse here than it is on the test. Return policy is not tested on the replay any more; nothing built from this.
+- 2026-11-25 00:10 UTC: **ntl-ioprobe v1** (kaggle/glmll/build_ioprobe.py; CPU, no GPU quota; scratchpad p85/ioprobe_out_000936): /kaggle/input
+  datasets are **gcsfuse** mounts (kkb-production-mirror-us-east1); RAM 31 GB, 4 CPUs. Per file, disjoint ranges:
+  - K3 segments, one thread of 8 MiB reads: seg00 372, seg01 163, seg02 132, seg12 288, seg22 405 MB/s; mmap page walk
+    227-369 MB/s. GLM mirrors: 410-416 / 384-414 MB/s. So the K3 datasets are not slow per se.
+  - 16 threads of scattered 32 MiB preads: **2.6 MB/s** on every file (whole K3 seg05 the same way: 2.5 MB/s): gcsfuse
+    collapses on non-sequential access.
+  - Reading of ntl-k3check's 504 s for seg01 (~40 MB/s): ntl-segrun / llama.cpp loads that segment's tensors out of file
+    order (split-mid + NTL_OT1 placements), where seg00 (no overrides) loaded at ~310 MB/s. #137's stage then most likely
+    hit the guard. Fix to test: read each segment sequentially into the page cache (one thread) before / while the
+    previous segment computes. v2 pushed (CPU): page cache after a sequential read, scattered re-reads from it, two
+    concurrent sequential readers, local disk speed for the inter-segment state (~258 KB per row at f32).
+- 2026-11-25 00:16 UTC: **ntl-ioprobe v2** (CPU; scratchpad p85/ioprobe2_out_001615): K3 seg03 cold scattered 4 MiB reads 22.6 MB/s; one
+  sequential read of the whole segment 301.5 MB/s (18.75 GiB in 64 s), after which it sits in the page cache (buff/cache
+  23 GB) and scattered re-reads run at 5,478 MB/s, a sequential re-read at 4,405 MB/s. Two concurrent sequential readers:
+  352 MB/s total. Local disk (/kaggle/temp, overlay): write 211 MB/s with fsync, read 245 MB/s.
+  - k3_stage.py: prefetch() now keeps its thread and score_k3 waits for the segment's sequential read
+    (wait_prefetched) before ntl-segrun starts; the old code started the next ntl-segrun while that read was still
+    going, so both read the same file out of order (seg01's 504 s). Checked locally on a temp file; not run on a GPU.
+  - Why K3 stays parked: the inter-segment state is n_embd x 9 floats per row at f32 (258 KB): ~2.4 GB for ntl-k3check's
+    64 texts but ~10-15 GB per file at the 200-300 texts that would pay (two files per boundary, plus an 18.75 GB
+    segment in a 31 GB page cache), so beyond ~150-200 texts the cached segment is evicted (back to gcsfuse scattered
+    reads) or the state moves through a ~230 MB/s disk 22 times. With teddybrown's per-segment profile (~78 s I/O +
+    ~0.41 s/text), overlap gives ~1,900 s for 200 texts at best: ~5% of rows, about +0.003 OOF, ~+0.001 on the board,
+    less the GSQ-off / V1-cap cost. Not worth the ~1,700 s of GPU a check would take from the ~3,700 s left before 11-28.
+- 2026-11-25 00:18 UTC: kaggle/nlm/publish_sopb.py drafted (the page for #138 if it beats the Code-tab top: our header with the
+  exp078 / cross-run table, the LB table, credits to ranjeet258, lumibee, dennis6886, estopadilla and the stack authors, a
+  note before each of the four changed cells, the scored code byte for byte, 327 KB). Dry run OK on the committed
+  notebook (scored code = build); output trashed.
+- 2026-11-25 07:38 UTC: #138 (ntl-sopb v1, the 0.720 + lumibee v66's PB-115 head and hybrid 0.25 update) scored **0.722** (07:37 UTC),
+  +0.002 over the 0.720 code, as the cross-run checks predicted. Our best so far, but not shared: the Code tab's top is now
+  lightningv08's "0.724 | GLM PB115 + Sibling Odds + Qwen3.8-27B" (last run 00:18 UTC, leaderboard CSV 07:37: his team
+  0.724 at 00:18:18). The bar for sharing is now > 0.724. CSV: lumibee's team (UJS) 0.721, lbjyang / areebbb / zayd88903 /
+  huanansu / lucifer19 / estopadilla 0.721, ranjeet258 / dennis6886 0.720.
+- 2026-11-25 07:45 UTC: lightningv08's 0.724 read (kaggle/nlm/upstream_lightning_724.ipynb, sha a5f6adde, pulled 07:38). It is
+  lumibee's v66 (PB-115 head, hybrid 0.25 with the direct 3-class head, broad Fable return, comp stack off, v66's V1 cost
+  constants) + ranjeet258's sibling odds (0.55 / 0.8) + PB-115's 18-class log-probs pooled with 25% of the legacy
+  54-feature head (ll_model.json): ll = logaddexp(log .75 + pb115, log .25 + legacy). The rest is a restructure (pinned
+  input paths, every cell under "if not FAST_COMMIT", so its commit checks nothing; the GSQ timeout removed). Board:
+  v66 0.721, our #138 (guard + comp stack on) 0.722, the 0.724. Neither v66 nor the 0.724 handles GLM-5.3's slot
+  corruption: lumibee's PB-115 train run has 42 rows above median + 4 MAD-sd of d:lp_mean (32 above 6).
+  exp079 (experiments/exp079_lv724_clean.py) replays the 0.724 and tests our clean PB-115 fit and the test-time skip;
+  kaggle/nlm/build_lv724.py builds the fork (ntl-lv724cs), build_lv724smoke.py a CPU check of the patched stage on
+  Kaggle (ntl-lv724smoke v1 pushed 07:45).
+- 2026-11-25 07:49 UTC: ntl-lv724smoke v1 COMPLETE (07:48): on Kaggle with lumibee's real PB-115 train features, the patched stage
+  (ntl-lv724cs) drops 42 train rows (median 0.1461, MAD-sd 0.1764, skip threshold 1.2044 = exp079's), outputs finite, and
+  differs from the unpatched head; "lv724 patch smoke ok". The skip snippet is unit-tested locally on synthetic inputs.
+  exp079 after 2 of 4 splits (vs the 0.724 replay): lumi->ours clean +0.0011 / +0.0004, clean + skip +0.0015 / +0.0007,
+  skip alone -0.0004 / -0.0004; A->B clean -0.0011 / -0.0007, clean + skip -0.0007 / -0.0004. exp080 (pool-weight
+  sweep 0-0.55, with and without clean + skip) queued after it.
+- 2026-11-26 19:05 UTC: exp079 done (outputs/exp079/run.log; vs the 0.724 replay). Means over 4 splits: lumi->ours (as deployed) clean
+  +0.0009, clean + skip +0.0011, skip alone -0.0004, v66 +0.0013, sopb -0.0031; A->B clean -0.0009, clean + skip
+  -0.0006, skip +0.0001. Test-like draws (300 each), clean + skip: lumi->ours k2 +0.0008 (>0 48%, <0 31%), mix +0.0015
+  (>0 50%, <0 26%); A->B k2 -0.0005, mix -0.0005. The deployed setup is lumi->ours: lumibee's fitting run has 42 K4 rows,
+  the old-prefix run A only 13, so cleaning matters more there. The replay again does not see the 0.724's sibling odds +
+  legacy pool (+0.003 on the board), so it is weak on post-processing. exp080 never started: its until-loop waited on
+  `pgrep -f exp079_lv724_clean.py`, which matched the loop's own command line (lost ~1 day); started directly at 19:02.
+  Board 19:02 (Code tab + LB CSV): areebbb "0.728 | The Model Lineup" (lightningv08's V52 0.724 code packaged in one cell, plus
+  notes), lightningv08 "0.727 | Qwen3.8-27B + PB115 Hybrid + Sibling Odds" (mathleteutd V12 = lumibee's PB-115 hybrid at 40%
+  GLM cover + sibling odds, 0.725; plus GSQ 3.5% and hybrid alpha 0.40; no legacy pool, m3 from the 18-class head);
+  LB counts 0.731 x6, 0.730 x8, 0.729 x2, 0.728 x7, 0.727 x50, 0.726 x56. Bar for sharing: > 0.728.
+  kaggle/nlm/build_lv727.py: ntl-lv727cs = the 0.727 + build_lv724's clean + skip patch (stage cell only, 3 hunks; anchors
+  and scope checked: feats rows follow sel_ids, delta has one row per selected text); the 0.727's base64 token module
+  equals the 0.724's, so build_lv724smoke.py now also builds the smoke for ntl-lv727cs. Smoke (CPU) v2 and the
+  ntl-lv727cs GPU commit v1 pushed 19:05.
+- 2026-11-26 19:12 UTC: #139 ntl-lv727cs v1 submitted 19:09:42 UTC (sub 58962458; see submissions/INDEX.md). Smoke v2 on the 0.727 stage OK
+  (42 rows dropped, skip 1.2044, finite, differs from the unpatched head); commit COMPLETE 19:08, pulled code == build,
+  committed prefix_variant_stage.py == build, no traceback, 3 rows. verify_commit.py is gone (it lived in a scratchpad
+  folder the 3-day cleaner removed); the same checks were run by hand.
+  exp080 (outputs/exp080/run.log), stopped after 3 of 4 splits because the 0.727 has no pool: vs the 0.724 replay (p 0.25),
+  no pool + clean + skip lumi->ours +0.0030 / +0.0022 / +0.0011, A->B -0.0026 / +0.0007 / -0.0022; no pool without the
+  fix lumi->ours +0.0000 / +0.0007 / +0.0011, A->B -0.0015 / +0.0004 / -0.0015. So on the no-pool head the fix is worth
+  +0.0015 as deployed (lumi->ours) and -0.0005 on A->B, the exp079 pattern. Pool weights 0.15-0.55 without the fix: flat.
+  exp081 (experiments/exp081_lv727_knobs.py) started: the 0.727 replayed (ll18 only, m3 from ll18, alpha 0.40, cover 0.40,
+  broad return, sibling odds) with #139's clean + skip as the reference; sweeps alpha 0.25-0.70 and cover 0.30-0.60.
+  Our 11-22 check found cover > 30% flat out of fold, but without sibling odds, which reads the stage's within-family
+  evidence on every covered row. The stage's planner caps cover at what fits the time left, so a higher cap is safe.
+- 2026-11-26 19:21 UTC: exp081 4-split means vs #139 (alpha 0.40, cover 0.40, clean + skip), lumi->ours / A->B:
+  - the 0.727 itself -0.0010 / +0.0002; clean without skip -0.0007 / -0.0004 (the skip helps in both setups here).
+  - alpha 0.25 -0.0001 / +0.0002, 0.55 +0.0001 / -0.0003, 0.70 +0.0010 / -0.0018: noise, no lever.
+  - cover 0.30 -0.0006 / -0.0005; 0.50 +0.0008 / +0.0002 (per split lumi->ours +7 / +11 / +4 / +11, A->B +11 / +4 / +4 / -11
+    x 1e-4); 0.60 +0.0010 / +0.0002 (A->B 2 of 4 splits > 0); alpha 0.55 + cover 0.50 +0.0007 / -0.0005.
+  - So with sibling odds, cover rises 0.30 < 0.40 < 0.50 in both setups (the board's 30 -> 40% step agrees), unlike
+    our 11-22 no-sibling-odds check. The planner caps the cover at what fits before 8.8 h (reserve 180 s), so a 0.50
+    cap gives min(fit, 50%) >= the 0.40 cap's cover; it cannot overrun the budget unless the stage is slower than its
+    shrink handles, as for the 0.40 cap.
+  build_lv727.py: cover option; ntl-lv727cs rebuilt (code sha unchanged, 9e3d6ca4); ntl-lv727cs-c50 (= #139 with
+  --max-cover 0.50 in the stage-run cell; code sha a4f58658) pushed 19:21 as a GPU commit. GPU 71,759 / 75,600 s (the
+  #139 commit used ~20 s). Draws pending.
+- 2026-11-26 19:22 UTC: exp081 draws (200 each, vs #139; lumi->ours k2 / mix, A->B k2 / mix): cover 0.50 +0.0004 / +0.0001 / +0.0004 /
+  +0.0001; cover 0.60 +0.0010 / +0.0002 / +0.0007 / +0.0005; cover 0.30 +0.0002 / -0.0002 / -0.0000 / -0.0002; clean
+  without skip -0.0006 / -0.0007 / -0.0004 / -0.0003 (> 0 in 0-9% of draws: the skip is the steadiest piece); the 0.727
+  itself -0.0001 / -0.0006 / +0.0005 / +0.0004; alpha: no consistent sign. Cover 0.50 and 0.60 are both small positives;
+  on the hidden run both caps likely bind at the same planner-limited cover (est. ~43-50% with this stack's runtime), so
+  the committed 0.50 variant (ntl-lv727cs-c50) is the #140 candidate.
+- 2026-11-26 19:38 UTC: #140 ntl-lv727cs-c50 v1 submitted 19:23:51 UTC (sub 58962924; commit COMPLETE 19:23, pulled code == build, committed
+  stage == build, no traceback, 3 rows). 3 slots left on 11-26, held: the other exp081 knobs are noise (alpha) or the
+  same lever (cover 0.60, likely the same planner-limited cover as 0.50 on the hidden run).
+  kaggle/nlm/publish_lv727.py: the page for #139 / #140 if one beats the Code-tab top (> 0.728 now). Same kernel made
+  public with a new title by quick_save.py (as the 0.706), so the scored version keeps its score. Header: what the
+  corruption is (batch-slot pattern, numbers from 11-23), the two-part rule with its code, the board precedent
+  (#135 0.716 -> #136 0.718), the exp081 replay numbers vs the 0.727 (as deployed +0.0010; clean without skip +0.0003;
+  draws +0.0001 / +0.0006; the A->B check -0.0002 to -0.0005, stated as such), the cover table for -c50, LB table,
+  credits (lightningv08, mathleteutd, goodpjw, lumibee, ranjeet258, dennis6886, areebbb, estopadilla, prvsiyan,
+  jamesliebel, Llama licence), a note before each changed cell; then the 0.727's own cells and credits. Dry runs on the
+  scored v1 pulls: 35 / 36 cells, ~316 KB, code byte for byte; quick_save.py --dry-run OK. visibility_of.py hit a 429
+  after 25 inputs (all public); rerun at publish time.
+  User (19:2x UTC): commit as soon as the submissions are scored, without waiting for a command, and with no co-author
+  trailer (memory commit-sole-author updated).
+- 2026-11-26 19:39 UTC: skip threshold from the scored run's own d:lp_mean (self-calibrated) vs the fitting run's constants (shipped): the
+  same prefix gives the same constants (lumi 0.1461 / 0.1764 vs ours 0.1448 / 0.1757; A 0.0114 / 0.2009 vs B 0.0113 /
+  0.2035), and identical flags at K 4-6 (lumi->ours 35 / 29 / 27, A->B 13 / 7 / 6). No lever; the shipped rule stands.
+- 2026-11-26 20:40 UTC: exp082 (experiments/exp082_sib_odds_knobs.py) started while #139 / #140 score: ranjeet258's sibling-odds pass
+  on the 0.727 + clean + skip (cover 0.40 = #139, 0.50 = #140), one knob at a time: weight 0.35 / 0.80 (0.55 published),
+  clip 2 / 5 (3), refined margin 0.5 / 1.2 (0.8), and the pass off. Same replay, setups and draws as exp081.
+- 2026-11-26 20:46 UTC: exp082 done (5 min; outputs/exp082/run.log). Sibling-odds knobs vs #139, 4-split means lumi->ours / A->B:
+  clip 2 / 5 and margin 0.5 / 1.2 change no call at all (+0.0000 everywhere, draws 0% > 0); weight 0.35 +0.0008 / -0.0006,
+  0.80 -0.0003 / -0.0004; the pass off +0.0000 / -0.0004 (draws +0.0001 to +0.0008, > 0 in 36-46%). cover 0.50 (#140)
+  again +0.0008 / +0.0002. The pass sits at its optimum in this replay and moves few rows; no lever, the 3 slots left on
+  11-26 stay held.
+- 2026-11-27 03:05 UTC: #139 (ntl-lv727cs: the 0.727 + clean + skip) scored **0.720**, -0.007 vs the 0.727 (scored 0.727 for lightningv08;
+  its copies show 0.727 / 0.728 as team bests for orel1986, star231, zayd88903, chenghaoge2026, mugundhany). Checks so far:
+  (1) no input of the kernel changed after 11-25 07:34 (inputs_of.py: open pool v19 11-25, PB-115 v1 11-24), so not data
+  drift; (2) the patched stage re-read: d:lp_mean = flash - glm53 in build_54_matrix (sign right), the skip zeroes delta
+  rows aligned with feats.loc[sel_ids], save() JSON fields are plain floats/ints; the patch can move at most the ~1% skipped
+  texts plus the 42-row refit, i.e. well under 0.007 of balanced accuracy unless the stage failed outright on the hidden
+  run (fallback to the base: about 0.720 is where the 0.727 sits without its stage). No GPU check possible before the 11-28
+  quota refresh (~1 h left, pay-to-scale on). #140 (same patch + cover 0.50) decides it: ~0.720 again = the patch breaks
+  the hidden run; ~0.727 = #139 was run noise. Board: mathleteutd team 0.730 (19:40 11-26), Code tab sorted by score now
+  opens with mathleteutd's "GLM Queue Ramp from Alpha 0.50" (19:38) and jnliang's V90 above the 0.727: bar ~0.730.

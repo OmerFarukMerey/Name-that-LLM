@@ -2408,3 +2408,24 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   +0.0001. Test-like draws at 0.22: -0.0002 to -0.0006 in all four. The two setups disagree in sign at 22% and both lose
   at 15%; mass x sqrt(closeness) reads the same. As exp051 (11-14) found for other selection rules, the queue is
   saturated: the extra close calls are rows the stage rarely fixes.
+- 2026-11-27 12:21 UTC: board: dennis6886's "[Mod-3] GLM Queue Ramp 0.55-0.65" (the queue ramp with hybrid alpha 0.55, submitted 04:40)
+  = **0.729** (team 奶龙 0.727 -> 0.729, no other submission since). Alpha 0.50 draws: 0.728 / 0.730 / our 0.729; 0.55:
+  0.729; flat 0.60 (mathleteutd) sits below the 0.727s on the score-sorted Code tab. The blend share has plateaued at
+  0.50-0.55: no lever there. Watching the board (p88/watch_board.sh) for flexonafft's close-call queue (submitted 11:06).
+- 2026-11-27 12:42 UTC: ozertuu's "0.728 | Residual Sibling Gating + PB115 Hybrid" (updated 11:01) jumped to #1 of the score-sorted Code
+  tab, but his team (llmcini) is at 0.725 (last submission 11-26 22:17) on a CSV that already shows dennis6886's 0.729, so
+  the position is a listing artefact of the fresh version, not a score above 0.730. Its config is lightningv08's 0.724
+  line (alpha 0.35, cover 0.40, GSQ 3.5%, comp_w 0.15): nothing new to take.
+- 2026-11-27 19:06 UTC: board (watcher fired 19:05): **flexonafft's close-call queue = 0.730** (team Igor Zharov 0.727 -> 0.730, submitted
+  11:07; the notebook is still listed as "NTL | Kiro Reproduction + Residual after GLM", its cells are "GLM Queue Ramp |
+  Prioritize Close Calls" = the queue ramp + GLM mass x closeness queue order). It ties its base (the queue ramp 0.730),
+  as exp085 predicted: no lever. **llmcini (ozertuu, amonstream) 0.725 -> 0.730** from a submission at 07:39. The public
+  notebook (16:37, retitled "0.730+ | Residual Sibling Gating + Dual-27B NF4 + PB115 Tri-Head Hybrid") now adds a
+  "Stage 1.5": two public Qwen3.8-27B NF4 LoRA classifiers (nischaydnk/ntl-27b-adapters-pub e162 + e152,
+  nischaydnk/ntl-27b-nf4-shard1-4, takasuh168/qwen38-27b-nf4-name-that-llm; the jnliang V90 lineage) for top-4 close calls,
+  a tri-head PB-115 stage (44% LR + 36% LightGBM + 20% RBF-SVC) and the queue ramp, with the native / GSQ deadlines cut
+  to 5.5 h / 4.6 h for time. Which version scored at 07:39 is not visible; either way it ties 0.730. Board: four teams
+  at 0.730 (Rohan, qianzhang, llmcini, Igor Zharov), nothing above; ours 0.729.
+  The 27B stage in that merge is the public e162 / e152 adapters, not jnliang's private warm soup (V90's 0.730 needs the
+  soup), and they were fitted on the train passages, so no OOF check is possible. With the merge tying the queue ramp,
+  nothing shows it adds on top: no lever, slots held (19:08 UTC).

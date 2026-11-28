@@ -2468,3 +2468,15 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
     byte-identical). experiments/exp087_prefix_r.py: heads ours -> ours on B / CB (prefix C, the null control) / RB /
     RR, head alone and the queue-ramp replay. MPS note: batched left-padded generation breaks on MPS (rows decode to
     "!!!"); CPU fp32 is fine, so the kernel redoes any such row unpadded.
+- 2026-11-28 12:10 UTC: **exp087 prefix R (Flash) = negative** (outputs/exp087/rb.log). ntl-promptrec: 2,699 requests in 1,065 s (Qwen3-8B,
+  0 empty, 0 redone); ntl-glmllpr-flash COMPLETE 11:58 UTC (~1.9 h T4). Same-run heads (ours -> ours), 4 splits:
+  - B: head 0.226-0.235, trio block BA 0.748-0.766, GLM pair AUC 0.902-0.906, replay 0.6898-0.6942.
+  - CB (prefix C control): replay -0.0012 (0/4); k2 -0.0019, mix -0.0008.
+  - **RB: head 0.217-0.224, trio 0.699-0.715, pair AUC 0.881-0.887, replay -0.0121 (0/4); k2 -0.0130 (<0 in 91%),
+    mix -0.0108 (86%).**
+  Why: alignment is fine (n_tok identical to B, the surprising tokens sit at the same positions), but under a specific
+  request GLM-Flash is very peaked on the opening: the first 3 text tokens average lp -8.9 / -6.8 / -6.3 under B and
+  -5.4 / -2.6 / -3.0 under R, and many openings go to p ~ 1 ("Explain the importance of data science communities ..."
+  -> "Data science communities" at rank 0). A request reverse-engineered from the passage explains every model's
+  opening, and the opening is where the GLM pair is told from the rest. RR (ntl-glmllpr-glm53) still queued; exp088
+  tests R and the old prefix as extra columns next to B instead of replacements.

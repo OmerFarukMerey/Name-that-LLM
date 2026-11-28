@@ -12,6 +12,7 @@ out of fold on the same run (ours -> ours, no cross-run noise for any of them):
   CB  Flash C + GLM-5.3 B  (estopadilla's prefix C, exp071's null: a negative control)
   RB  Flash R + GLM-5.3 B
   RR  Flash R + GLM-5.3 R  (when ntl-glmllpr-glm53 exists)
+  TB  Flash T + GLM-5.3 B  (exp089: only the tone the request names, "... about N words in a <tone> tone, ...")
 Readouts: the PB-115 head alone (18-class BA, GLM-trio block BA, GLM pair vs rest AUC), and the Code-tab top's
 queue-ramp replay (exp083 REF: alpha 0.50 ramped, cover 0.40) over 4 fold splits and test-like draws.
 
@@ -34,18 +35,24 @@ from ntl.metrics import balanced_accuracy  # noqa: E402
 X, B, E = C.X, C.B, C.E
 GR = C.R / "outputs" / "glm_runs"
 RUNS = {"B": ("dl_glmllp_flash", "dl_glmllp_glm53"), "CB": ("dl_glmllpc_flash", "dl_glmllp_glm53"),
-        "RB": ("dl_glmllpr_flash", "dl_glmllp_glm53"), "RR": ("dl_glmllpr_flash", "dl_glmllpr_glm53")}
+        "RB": ("dl_glmllpr_flash", "dl_glmllp_glm53"), "RR": ("dl_glmllpr_flash", "dl_glmllpr_glm53"),
+        "TB": ("dl_glmllpt_flash", "dl_glmllp_glm53")}   # exp089's prefix T: the request's tone only
 REF = "B"
 TRIO = ["claude-fable-5", "glm-5.3", "glm-5.3-flash"]
 
 
 def main():
-    y, prompts, texts = C.y, C.prompts, C.texts
-    lab = list(C.LABELS)
     designs = {}
     for tag, (fl, gl) in RUNS.items():
         if (GR / fl / "out").is_dir() and (GR / gl / "out").is_dir():
             designs[tag], _ = C.run_design(GR / fl / "out", GR / gl / "out")
+    evaluate(designs)
+
+
+def evaluate(designs):
+    """designs: {tag: train design}, REF first; each fitted and scored out of fold, then replayed."""
+    y, prompts, texts = C.y, C.prompts, C.texts
+    lab = list(C.LABELS)
     print("designs:", {k: v.shape for k, v in designs.items()}, flush=True)
     S = E.style(texts)
     flags = (np.array([" — " in t for t in texts]), np.array(["’" in t for t in texts]), np.array(["—" in t for t in texts]))

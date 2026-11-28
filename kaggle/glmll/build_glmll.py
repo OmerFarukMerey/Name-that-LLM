@@ -14,6 +14,7 @@ scores (out/<tag>_scores.npz) rebuild the 160-token features and any longer cut 
     python kaggle/glmll/build_glmll.py prefix   # ntl-glmllp-{flash,glm53}/: the 0.716's user-turn prefix, cut 512
     python kaggle/glmll/build_glmll.py prefixc  # ntl-glmllpc-flash/: the same with estopadilla's prefix C, Flash only
     python kaggle/glmll/build_glmll.py prefixr [glm53]  # ntl-glmllpr-flash/: exp087's prefix R (Flash; glm53 too)
+    python kaggle/glmll/build_glmll.py prefixt  # ntl-glmllpt-flash/: exp089's prefix T (the request's tone only)
 
 The 512 cut makes each decode of 8 passages as long as its texts (up to 394 tokens); the stage cuts at 160, so most of
 its decodes are 8 x 173 rows. GLM-5.3 and Flash are mixture-of-experts and their per-token scores move with the decode
@@ -125,6 +126,20 @@ json.dump(_m, open('/kaggle/temp/rec_by_text.json', 'w', encoding='utf-8'), ensu
 os.environ['NTL_REC'] = env['NTL_REC'] = '/kaggle/temp/rec_by_text.json'   # env: the runner's environment
 print(len(REC), 'requests, e.g.', list(REC.values())[:2], flush=True)'''
 PROMPTREC_KERNEL = "omerfarukmerey/ntl-promptrec"
+# exp089's prefix T: prefix R told GLM the topic, and the request (reverse-engineered from the passage) made every
+# model's opening near certain. T keeps only the tone the request names ("... in a poetic and vivid tone", 88% of
+# them), inside the 0.716's length instruction; a text whose request names no tone keeps the 0.716's user turn.
+USER_T = PREFIX716["user_template"].replace(" words,", " words{rec},")
+assert USER_T != PREFIX716["user_template"]
+TONE_RUN = REC_RUN.replace("    _m[t] = REC[i]\n", "    _m[t] = REC[i]\n").replace(
+    "_df = pd.read_csv(TRAIN)\n",
+    "import re\n_tone = re.compile(r'(?:in|using|with) an? ([a-z ,\\-]+?) (?:tone|style|voice|manner)\\b', re.I)\n"
+    "_art = lambda w: 'an' if w[0] in 'aeiou' else 'a'\n"
+    "REC = {k: (lambda h: f' in {_art(h.group(1).lower())} {h.group(1).lower()} tone' if h else '')(_tone.search(v))\n"
+    "       for k, v in REC.items()}\n"
+    "print('tone for', sum(bool(v) for v in REC.values()), 'of', len(REC), flush=True)\n"
+    "_df = pd.read_csv(TRAIN)\n")
+assert TONE_RUN.count("_tone.search") == 1
 
 
 def prefix_run(src, prefix=PREFIX716["prefix"], user=PREFIX716["user_template"]):
@@ -133,7 +148,8 @@ def prefix_run(src, prefix=PREFIX716["prefix"], user=PREFIX716["user_template"])
               "# the test-time stage's\n",
               f"PREFIX, USER = {prefix!r}, {user!r}   # the 0.716's"
               + (" (prefix C)" if prefix != PREFIX716["prefix"] else "")
-              + (" (user turn: exp087's prefix R)" if user != PREFIX716["user_template"] else "") + "\n"),
+              + (" (user turn: exp087's prefix R)" if user == USER_R else " (user turn: exp089's prefix T)"
+                 if user == USER_T else "") + "\n"),
              ("art = sorted(os.path.dirname(p) for p in glob.glob('/kaggle/input/**/ntl-bin/ntl-segrun', recursive=True))[0]\n",
               "import hashlib\n"
               "sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()\n"
@@ -146,13 +162,14 @@ def prefix_run(src, prefix=PREFIX716["prefix"], user=PREFIX716["user_template"])
     return src
 
 
-def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_c=False, prefix_r=False):
+def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_c=False, prefix_r=False,
+          prefix_t=False):
     datasets, pattern, n_seg = MODELS[tag]
     name = (f"ntl-glmll-{tag}" if cut == MAX_TEXT_TOKENS else f"ntl-glmll{cut}-{tag}") if seed is None else \
         f"ntl-glmll{cut}s{seed}-{tag}"
     if prefix:
         assert seed is None and not pool and cut == MAX_TEXT_TOKENS
-        name = f"ntl-glmllp{'c' if prefix_c else 'r' if prefix_r else ''}-{tag}"
+        name = f"ntl-glmllp{'c' if prefix_c else 'r' if prefix_r else 't' if prefix_t else ''}-{tag}"
     if pool:
         import pandas as pd
         name, datasets = f"ntl-glmllpool-{tag}", datasets + [POOL_DATASET]
@@ -177,7 +194,9 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_
               + (" (his prefix C, from section 3.4 of [0.717 | Robust GLM V1 on Two Bases](https://www.kaggle.com/code/"
                  "estopadilla/0-717-robust-glm-v1-on-two-bases-what-failed))" if prefix_c else "")
               + (", the user turn led by the request ntl-promptrec reconstructed from each passage (exp087's prefix R: "
-                 f"`{USER_R}`)" if prefix_r else "") + ". The three "
+                 f"`{USER_R}`)" if prefix_r else "")
+              + (", with the tone named by the request ntl-promptrec reconstructed from each passage (exp089's "
+                 f"prefix T: `{USER_T}`, {{rec}} = ' in a <tone> tone' or empty)" if prefix_t else "") + ". The three "
               "code files are that notebook's V1 payload, unchanged; `ntl-segrun` is its build "
               "([ntl-glm-prefix-ab](https://www.kaggle.com/code/estopadilla/ntl-glm-prefix-ab)); the GGUF segments "
               f"are jamesliebel's mirrors. Cut at {cut} tokens, so every shorter cut can be rebuilt offline.")
@@ -186,17 +205,19 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_
                   "source": "import os\nos.makedirs('/kaggle/temp/glmll', exist_ok=True)"})
     for f in ("segio.py", "features.py", "run_pipeline.py"):
         code = ((SRC716 if prefix else SRC) / f).read_text(encoding="utf-8")
-        if prefix_r and f == "run_pipeline.py":
+        if (prefix_r or prefix_t) and f == "run_pipeline.py":
             assert code.count(REC_LINE) == 1
             code = code.replace(REC_LINE, REC_PATCH)
         cells.append({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None,
                       "source": f"%%writefile /kaggle/temp/glmll/{f}\n" + code})
     run = RUN.format(tag=tag, pattern=pattern, n_seg=n_seg, max_tok=cut,
                      seed_line="" if seed is None else f"\nSEED = {seed}",
-                     shuffle=POOL.format(ids=ids) if pool else REC_RUN if prefix_r else "" if seed is None else SHUFFLE)
+                     shuffle=POOL.format(ids=ids) if pool else REC_RUN if prefix_r else TONE_RUN if prefix_t else
+                     "" if seed is None else SHUFFLE)
     cells.append({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None,
                   "source": prefix_run(run, PREFIX_C if prefix_c else PREFIX716["prefix"],
-                                       USER_R if prefix_r else PREFIX716["user_template"]) if prefix else run})
+                                       USER_R if prefix_r else USER_T if prefix_t else PREFIX716["user_template"])
+                  if prefix else run})
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
     out = HERE / name
@@ -205,7 +226,7 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_
     meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python",
             "kernel_type": "notebook", "is_private": True, "enable_gpu": True, "enable_tpu": False,
             "enable_internet": False, "dataset_sources": datasets, "competition_sources": ["name-that-llm"],
-            "kernel_sources": (["estopadilla/ntl-glm-prefix-ab"] + ([PROMPTREC_KERNEL] if prefix_r else []) if prefix
+            "kernel_sources": (["estopadilla/ntl-glm-prefix-ab"] + ([PROMPTREC_KERNEL] if prefix_r or prefix_t else []) if prefix
                                else ["estopadilla/ntl-glm-likelihood-train"]),
             "model_sources": [], "docker_image": DOCKER716 if prefix else DOCKER, "machine_shape": "NvidiaTeslaT4",
             "keywords": []}
@@ -215,7 +236,8 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_
 
 if __name__ == "__main__":
     import sys
-    cut = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] not in ("pool", "prefix", "prefixc", "prefixr") \
+    cut = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] not in ("pool", "prefix", "prefixc", "prefixr",
+                                                                                   "prefixt") \
         else MAX_TEXT_TOKENS
     if sys.argv[1:2] == ["pool"]:
         for t in MODELS:
@@ -223,6 +245,8 @@ if __name__ == "__main__":
     elif sys.argv[1:2] == ["prefixr"]:
         for t in (["flash"] + (["glm53"] if "glm53" in sys.argv[2:] else [])):
             build(t, prefix=True, prefix_r=True)
+    elif sys.argv[1:2] == ["prefixt"]:
+        build("flash", prefix=True, prefix_t=True)
     elif sys.argv[1:2] == ["prefixc"]:
         build("flash", prefix=True, prefix_c=True)
     elif sys.argv[1:2] == ["prefix"]:

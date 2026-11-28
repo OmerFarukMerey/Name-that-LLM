@@ -2549,3 +2549,8 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   B+OG64 +0.0017 (4/4), +0.0026 / +0.0013; B+O32 -0.0001 (2/4); nulls B+dup -0.0001 (2/4), +0.0000 / -0.0001,
   B+perm160 +0.0003 (3/4), -0.0013 / -0.0011. O64 is the steadiest design in both directions (forward +0.0020 /
   +0.0023 / +0.0025), so the candidate stays build_qro.py 64.
+- 2026-11-28 18:51 UTC: the T4 queue moved: ntl-glmllpr-glm53 RUNNING since ~16:30, ntl-glmllpt-flash since ~18:00. GPU quota 20.5k s
+  used + 41.4k s reserved by the two running sessions (Kaggle reserves each session's remaining max runtime) of
+  75.6k. kaggle/tools/push_when_free_q.sh = push_when_free.sh + a guard: it pushes only while total - used - reserved
+  >= MIN_FREE_S (default 4 h), so a new session cannot reach pay-to-scale even if every session runs long. It now
+  pushes ntl-glmllpo-flash (the old loop gave up after 4 h of "Maximum batch GPU session count of 2 reached").

@@ -34,8 +34,8 @@ def read(client):
         lines.extend((body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)).splitlines())
 
 
-with KaggleClient() as c0:
-    token = KaggleCredentials.load(client=c0).generate_access_token().token
+from kgltoken import access_token
+token = access_token()
 with KaggleClient(api_token=token) as client:
     t = threading.Thread(target=read, args=(client,), daemon=True)
     t.start()

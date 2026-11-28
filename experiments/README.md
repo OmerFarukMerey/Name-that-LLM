@@ -2429,3 +2429,11 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   The 27B stage in that merge is the public e162 / e152 adapters, not jnliang's private warm soup (V90's 0.730 needs the
   soup), and they were fitted on the train passages, so no OOF check is possible. With the merge tying the queue ramp,
   nothing shows it adds on top: no lever, slots held (19:08 UTC).
+- 2026-11-28 07:34 UTC: the board watcher was blind from 11-27 20:29 to 11-28 07:31: GenerateAccessToken returned 429 because
+  kglrun.py and kgl.py each generated a token on every call (two per leaderboard read). New kaggle/tools/kgltoken.py
+  (shared by kglrun.py, kgl.py, kernel_logs.py) reuses KAGGLE_API_TOKEN or the token cached in credentials.json while
+  valid (credentials.json still never written). Board at 07:33: unchanged (Rohan, qianzhang, llmcini, Igor Zharov 0.730;
+  ours 0.729). New since: goodpjw2008 "Paired LB Ablations | LB 0.728" (16 scored pairs on the 0.716-0.728 line: same
+  code twice 0.718 -> 0.718, 0.720 -> 0.719, 0.726 -> 0.728; best single change +0.001, the 25% legacy pool on the 0.728
+  code; it confirms the 0.001-0.003 noise floor, no lever); mizeroluckygall "GLM Queue Ramp & Sibling Residuals" = the
+  queue ramp verbatim (only the input check and report fields differ). No lever, slots held.

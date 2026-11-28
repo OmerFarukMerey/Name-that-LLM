@@ -2528,3 +2528,7 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   setup cell round-trips the shipped train features (max |diff| 5e-8). Stage-only BA (no post-processing), off -> on,
   folds 0-4: 0.7000 -> 0.7056, 0.6619 -> 0.6563, 0.7000 -> 0.7000, 0.7204 -> 0.7222, 0.6648 -> 0.6722 (mean +0.0019,
   as the replay's +0.0020). The view O pass is capped at 2x its estimate.
+- 2026-11-28 13:25 UTC: exp088d (experiments/exp088d_view_pair.py, outputs/exp088d/run.log; cross-run, entropy-matched): exp078's
+  31-column paired block between the B and O Flash readings (first 64 tokens). B+O64 +0.0022 (4/4), k2 +0.0021, mix
+  +0.0027; B+O64+P +0.0027 (4/4), +0.0024 / +0.0027; B+P alone +0.0019 (4/4), +0.0006 / +0.0009. The block adds
+  +0.0005 on the splits and nothing in the draws: not taken; the candidate stays build_qro.py 64.

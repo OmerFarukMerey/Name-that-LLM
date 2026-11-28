@@ -11,7 +11,8 @@ of a full Flash pass):
            view's rows permuted (columns that carry nothing about the text)
 Readouts as exp087.
 
-    python experiments/exp088b_prefix_stack_xrun.py [temper]   # temper: heads at B's mean entropy (exp088c)
+    python experiments/exp088b_prefix_stack_xrun.py [temper] [reverse]
+temper: heads at B's mean entropy (exp088c); reverse: fitted on the scored side and scored on the fitting side (exp088e)
 """
 import sys
 from pathlib import Path
@@ -54,6 +55,8 @@ def main():
                                          for M in designs["B+O160"])
     for tag, (a, b) in designs.items():
         assert a.shape == b.shape and np.isfinite(a).all() and np.isfinite(b).all(), tag
+    if "reverse" in sys.argv[1:]:
+        designs = {tag: (b, a) for tag, (a, b) in designs.items()}
     R87.evaluate(designs, temper="temper" in sys.argv[1:])
 
 

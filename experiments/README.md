@@ -2532,3 +2532,20 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   31-column paired block between the B and O Flash readings (first 64 tokens). B+O64 +0.0022 (4/4), k2 +0.0021, mix
   +0.0027; B+O64+P +0.0027 (4/4), +0.0024 / +0.0027; B+P alone +0.0019 (4/4), +0.0006 / +0.0009. The block adds
   +0.0005 on the splits and nothing in the draws: not taken; the candidate stays build_qro.py 64.
+- 2026-11-28 14:53 UTC: does view O fit the hidden run's time? The stage's planner (stage_qr.py) takes cover = min(what fits 1.1x
+  Flash + GLM-5.3 before 8.8 h less 180 s, max_cover x N), so at the queue ramp's cap 0.40 any slack is left over after
+  GLM-5.3. #141 (this pipeline, cap 0.50) went from submission 03:27 to score 11:10 (7.7 h including queue and the
+  300 s poll), so its stage stopped >= 1.1 h before the deadline: cover-capped, not time-limited, even at 0.50. At cap
+  0.40 the slack is that plus 0.10 x N texts of both passes (~0.6 h at N 4,000), ~1.7 h in all, against 1.25 x ~2,100 s
+  (~0.7 h) for view O at 64 tokens; at N 8,000 the pass needs ~1.2 h of a ~2.3 h slack. The upstream payload's
+  run_pipeline.py, segio.py, features.py and v1_stage.py are byte-identical to v1src716/ (sha256), so ntl-glmllpo-flash
+  also runs the exact invocation of the third pass (binary, runner, prefix O) before any submission depends on it.
+  Kaggle has started no GPU session for this account since ~12:08 (ntl-glmllpr-glm53 and ntl-glmllpt-flash QUEUED;
+  GPU used 7,709 s, unchanged). exp088e (exp088b reverse: fitted on ours + exp051's run, scored on lumibee's + exp050's,
+  entropy-matched) running.
+- 2026-11-28 15:16 UTC: **exp088e (exp088b reverse, entropy-matched; outputs/exp088e/run.log): view O at 64 tokens holds the other way
+  round.** Fitted on our prefix-B run + exp051's old-prefix run, scored on lumibee's + exp050's; replay vs B over 4
+  splits / k2 / mix: **B+O64 +0.0022 (4/4), +0.0021 (>0 61%), +0.0020 (57%)**; B+O160 +0.0021 (4/4), +0.0013 / +0.0011;
+  B+OG64 +0.0017 (4/4), +0.0026 / +0.0013; B+O32 -0.0001 (2/4); nulls B+dup -0.0001 (2/4), +0.0000 / -0.0001,
+  B+perm160 +0.0003 (3/4), -0.0013 / -0.0011. O64 is the steadiest design in both directions (forward +0.0020 /
+  +0.0023 / +0.0025), so the candidate stays build_qro.py 64.

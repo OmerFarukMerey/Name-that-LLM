@@ -2623,3 +2623,14 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   (build_qro.py 64, code sha 82a07972; shipped train features 2,699 x 25, sha-checked); its commit waits for a GPU slot
   (ntl-qrrcheck and ntl-glmllpr160s1-glm53 queued in both). kaggle/tools/verify_commit.py: the pre-submit checks
   (pulled code == build, submission.parquet, committed stage == build, no traceback); checked on #141's kernel: ALL OK.
+- 2026-11-28 22:44 UTC: **ntl-qrrcheck COMPLETE** (outputs/glm_runs/dl_ntl_qrrcheck; the upstream's image, Qwen3-8B mounted at
+  /kaggle/input/models/qwen-lm/qwen-3/transformers/8b/1). (a) the fork's request pass on 48 train texts: exit 0 in 80 s
+  including the model load (the plan budgets 240 s + 0.45 s per text, ~2.4x this); **46 / 48 requests identical** to
+  ntl-promptrec's, the two others paraphrases of it (batch neighbours). (b) the patched runner, 24 B + the same 24 texts
+  as R rows in one Flash pass at cut 160: exit 0, token counts equal to the train runs for every row; B rows vs
+  ntl-glmllp-flash |lp diff| median 0.0098, p90 0.17, first token median 0.018; **R rows vs ntl-glmllpr-flash median
+  0.0084, p90 0.14, first token median 0.009**: the request lands in each R row's user turn as in the train run (a
+  missing or misplaced request moves every token, the first ones most), and R rows are no noisier than B rows. Flash
+  moves with its decode neighbours too (p90 0.14-0.17 nats); the cross-run check covers that. 1,244 s for the pass,
+  mostly the cold read of the segments (seg 0 474 s). #142 (ntl-qro64, view O cut 64) submitted 22:41 UTC.
+  experiments/exp090x_rr_xrun.py written for the shuffled GLM-5.3 R run (running).

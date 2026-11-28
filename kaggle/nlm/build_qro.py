@@ -50,7 +50,8 @@ def view_o(a, frame, sel, sel_ids, tpc, left, save):
         frame.iloc[sel][['id', 'text']].to_csv(query, index=False)
         cmd = [sys.executable, a.pipeline, '--bin', a.bin, '--segs', a.flash_segs, '--csv', str(query), '--out', a.outdir,
                '--tag', 'flasho', '--work', str(Path(a.work) / 'state_o'), '--seq-batch', str(a.seq_batch),
-               '--state-dtype', 'auto', '--max-text-tokens', str(VO_CUT), '--prefix', PREFIX, '--budget-s', f'{left():.0f}']
+               '--state-dtype', 'auto', '--max-text-tokens', str(VO_CUT), '--prefix', PREFIX,
+               '--budget-s', f'{min(left(), 2.0 * est):.0f}']   # a pass twice its estimate is stopped
         if a.ubatch_div > 1:
             cmd += ['--ubatch-div', str(a.ubatch_div)]
         t = time.monotonic()

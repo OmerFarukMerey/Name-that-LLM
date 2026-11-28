@@ -2512,3 +2512,19 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   third stage pass after GLM-5.3 when 1.25x its estimate fits before the deadline, else PB-115 alone; train features
   shipped in the notebook from ntl-glmllpo-flash); the patched fit_and_predict_pb115 runs locally on a held-out fold
   (scratchpad p90/test_stage_vo.py: 145 columns, fold 0 GLM pair AUC 0.930 -> 0.942).
+- 2026-11-28 13:07 UTC: **exp088c (exp088b with every head scaled to B's mean entropy; outputs/exp088c/run.log): the gain is
+  information, not a softer head.** View O makes the head sharper, not softer (mean entropy B 2.311-2.316, O160
+  2.267-2.268, O64 2.291-2.295, perm 2.310-2.314). Entropy-matched, vs B: O160 +0.0025 (4/4), k2 +0.0015, mix +0.0018;
+  **O64 +0.0020 (4/4), k2 +0.0023 (>0 56%), mix +0.0025 (60%)**; OG160 +0.0035 (4/4); perm160 +0.0012 (3/4), -0.0011 /
+  -0.0008; dup -0.0006. Decision: candidate = the Code-tab top (queue ramp, 0.730) + view O at 64 tokens
+  (build_qro.py 64), the only change. Expected on the board: about half the replay gain (~+0.001; the GLM-5.3
+  corruption skip read +0.002 for +0.004 OOF), so a draw above 0.730 is likely but not certain. Waiting for
+  ntl-glmllpo-flash (train features with the deployed binary); both batch GPU slots are held by QUEUED kernels.
+- 2026-11-28 13:14 UTC: build_qro.py checked end to end (experiments/exp088_e2e/: the patched stage's main() on a held-out prompt fold,
+  fake_pipeline.py serving our real prefix-B readings and exp051's independent old-prefix Flash run, heads on the
+  other folds with exp050's view O at 64 tokens; the commit run never reaches this code because of FAST_COMMIT).
+  Paths: view O on (third pass, 145 columns, report 'view_o': 'done'), off (byte-identical behaviour to upstream),
+  skipped when 1.25x its estimate exceeds the time left, failed pass (exit 1) -> PB-115 alone; all exit 0. The new
+  setup cell round-trips the shipped train features (max |diff| 5e-8). Stage-only BA (no post-processing), off -> on,
+  folds 0-4: 0.7000 -> 0.7056, 0.6619 -> 0.6563, 0.7000 -> 0.7000, 0.7204 -> 0.7222, 0.6648 -> 0.6722 (mean +0.0019,
+  as the replay's +0.0020). The view O pass is capped at 2x its estimate.

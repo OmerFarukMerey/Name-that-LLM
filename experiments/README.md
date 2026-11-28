@@ -2612,3 +2612,7 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   kaggle/nlm/build_qrrcheck.py -> ntl-qrrcheck (GPU, the upstream's image and binary): Qwen3-8B requests on 48 train
   texts vs ntl-promptrec's, and a merged Flash pass (24 B + 24 R rows) vs the train runs. Queued before the shuffled
   GLM-5.3 R run (cross-run check), both by push_when_free_q.sh.
+- 2026-11-28 20:16 UTC: exp089 prefix T (outputs/exp087/tb.log; ntl-glmllpt-flash COMPLETE): Flash told only the request's tone, GLM-5.3
+  under B (TB): head 0.214-0.224, trio 0.744-0.748, pair AUC 0.893-0.900, replay **-0.0043 (0/4)**, k2 -0.0039, mix
+  -0.0033. Negative, like RB: a conditioning that only one of the two models gets breaks the Flash - GLM-5.3 contrasts.
+  Conditioning pays only when both read it (RR), and most as extra columns (B+RR, exp090).

@@ -2576,3 +2576,39 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   slack), and it has no cross-run check (one GLM-5.3 R run; GLM-5.3 moves with its decode neighbours, Flash does not).
   Next: a shuffled GLM-5.3 R run (decode neighbours as on the test) for a cross-run check, and a replay where R is read
   only on the top of the queue that fits the slack (B+RR head there, PB-115 elsewhere).
+- 2026-11-28 19:43 UTC: **exp088g (experiments/exp088g_rr_partial.py, outputs/exp088g/run.log): R read only on the top f of the GLM queue
+  (B+RR head there, PB-115 under B on the rest of the 40% queue), same run, vs the upstream replay:**
+  f 0.05 +0.0007 (4/4), draws +0.0010 / +0.0008; f 0.10 +0.0025 (4/4), +0.0025 / +0.0024; **f 0.15 +0.0056 (4/4), k2
+  +0.0054 (>0 76%), mix +0.0049 (70%); f 0.20 +0.0058 (4/4), +0.0063 / +0.0062**; f 0.30 +0.0059, f 0.40 +0.0059.
+  The gain sits in the top 15-20% of the queue. Cost at f 0.15 (~600 texts) by the stage's cost model: Qwen3-8B
+  requests ~400 s, Flash R 638 + ~1,340 s, GLM-5.3 R 1,326 + ~2,220 s, ~5,900 s as separate passes; ~4,400 s if the R
+  rows join the B passes (one fixed cost per model: the runner's user turns would have to be per row, not per text).
+  The hidden run's slack after the B passes at cover 0.40 is uncertain (#141 finished <= 7.7 h with cap 0.50; the
+  cost model may be pessimistic, ozertuu's notebook refits it to "free ~22 min"), so a deployment must plan the R
+  share from the time left. exp088h (the same with the B cover lowered to make room) running.
+- 2026-11-28 19:51 UTC: **exp088h (exp088g grid, outputs/exp088h/run.log): B cover traded for R reads**, vs the upstream (cover 0.40,
+  no R), 4 splits / k2 / mix: cover 0.25 / 0.30 / 0.35 without R -0.0013 / -0.0007 / -0.0002; with R on the top f:
+  c 0.25 f 0.15 +0.0043 / +0.0048 / +0.0033, f 0.20 +0.0045 / +0.0057 / +0.0047; **c 0.30 f 0.15 +0.0048 / +0.0052 /
+  +0.0043, f 0.20 +0.0050 / +0.0061 / +0.0057**; c 0.35 f 0.20 +0.0056 / +0.0063 / +0.0062; all 4/4 splits. R on the
+  top 15-20% is worth ~7x the last 10-15% of B cover. Deployment sketch (exp090, if the shuffled GLM-5.3 R run confirms
+  the gain across runs): a Qwen3-8B request pass on the top of the queue, R rows appended after the B rows in the same
+  Flash and GLM-5.3 passes (one fixed cost per model; the runner's shrink then drops R rows first), the B cover cap
+  lowered to make room, and a B+RR head (lumibee's B + our RR train runs) on the rows read both ways.
+- 2026-11-28 20:03 UTC: **exp090 built: kaggle/nlm/build_qrr.py -> ntl-qrr20c25** (the queue ramp + R rows on the top of the queue).
+  Stage patches: plan (R rows for the top k <= 20% of the test before B cover above 25%, B then up to 40%, all by the
+  stage's 1.1x cost model plus a Qwen3-8B request pass at 240 s + 0.45 s per text); the request pass
+  (/kaggle/temp/v1_promptrec.py = ntl-promptrec's prompt and decoding, subprocess, 2x time limit); R rows (id + '#r')
+  after the B rows in the same Flash and GLM-5.3 passes (NTL_REC_ROWS: a per-row request before the 0.716's length
+  instruction; the run_pipeline.py patch is inert without it); R rows that do not fit GLM-5.3 dropped first; the
+  runner's shrink keeps a prefix, so it drops R rows first; the B+RR head (lumibee's PB-115 train features + our RR
+  runs at cut 160, shipped gzip+base64 with sha256) on rows read both ways, entropy-matched on those rows to PB-115.
+  The payload's v1_token_features.py on our B runs cut at 160 equals the replay's extra61 exactly (max |diff| 0.0), so
+  the shipped R train features are the replay's.
+  experiments/exp090_e2e/ (fake runner serving our B / R runs and checking every row's user turn; fake request pass
+  serving ntl-promptrec's requests): stage-only BA, upstream -> exp090 (R on 107-108 texts, B 0.40), folds 0-4:
+  0.7000 -> 0.7093, 0.6619 -> 0.6563, 0.7000 -> 0.7056, 0.7204 -> 0.7278, 0.6648 -> 0.6796 (mean +0.0063; replay +0.0058
+  at c 0.40 f 0.20). Fold 1 paths: too little time -> 'off', upstream result; request pass exit 1 -> upstream; Flash
+  drops 30 rows -> R on 77 texts (0.6601); GLM-5.3 drops every R row -> upstream; all exit 0.
+  kaggle/nlm/build_qrrcheck.py -> ntl-qrrcheck (GPU, the upstream's image and binary): Qwen3-8B requests on 48 train
+  texts vs ntl-promptrec's, and a merged Flash pass (24 B + 24 R rows) vs the train runs. Queued before the shuffled
+  GLM-5.3 R run (cross-run check), both by push_when_free_q.sh.

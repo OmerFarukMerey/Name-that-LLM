@@ -2480,3 +2480,35 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   -> "Data science communities" at rank 0). A request reverse-engineered from the passage explains every model's
   opening, and the opening is where the GLM pair is told from the rest. RR (ntl-glmllpr-glm53) still queued; exp088
   tests R and the old prefix as extra columns next to B instead of replacements.
+- 2026-11-28 12:24 UTC: **exp088 (experiments/exp088_prefix_stack.py, outputs/exp088/run.log): extra Flash readings as added
+  columns = positive on every split.** Same-run heads (ours -> ours), PB-115 + a second reading's 24 columns (+ its
+  diff-feature contrasts against B's Flash), queue-ramp replay vs B over 4 splits / 200 test-like draws (k2, mix):
+  - B+R (Flash prefix R): +0.0026 (4/4); k2 +0.0013 (>0 56%), mix +0.0010 (50%).
+  - B+O (Flash old prefix, the stage's own "Reasoning Effort: Max" prefix, no user turn): +0.0026 (4/4); k2 +0.0020
+    (56%), mix +0.0018 (56%).
+  - B+OG (Flash + GLM-5.3 old prefix): +0.0031 (4/4); k2 +0.0028 (66%), mix +0.0018 (59%).
+  - B+R+O: +0.0033 (4/4); k2 +0.0036 (76%), mix +0.0033 (62%).
+  GLM pair AUC 0.902-0.906 -> 0.913-0.928 in every case; the 18-class head moves little. Flash is deterministic
+  across runs (lumibee's prefix-B Flash features = ours, correlation 1.0 on all 24 columns), so a second Flash
+  reading only carries the GLM-5.3 run noise B already has. Open: does it survive a new run (exp088b: heads fitted on
+  lumibee's B run + exp050's old-prefix run, scored on ours + exp051's, with nulls: B's Flash columns duplicated and
+  a row-permuted view), and how short can the second reading be (160 / 64 / 32 tokens). Test-time cost of view O at
+  cover 0.40 (cost model): ~4,300 s for a full 160-token Flash pass, ~2,100 s at 64 tokens. ntl-glmllpo-flash
+  (build_glmll.py prefixo: view O read with the deployed stage's binary, sha a9e071..., and runner, cut 160) waits for
+  a GPU slot (2 batch sessions max; ntl-glmllpt-flash and ntl-glmllpr-glm53 both QUEUED since 12:12 / 10:06).
+- 2026-11-28 12:44 UTC: **exp088b (experiments/exp088b_prefix_stack_xrun.py, outputs/exp088b/run.log): view O survives a new run.**
+  Heads fitted on lumibee's prefix-B run + exp050's old-prefix run, scored on our prefix-B run + exp051's (its own
+  decode), as deployed; replay vs B over 4 splits / k2 / mix draws:
+  - nulls: B+dup (B's Flash columns twice) -0.0006 (1/4), -0.0003 / -0.0000; B+perm160 (view rows permuted) +0.0012
+    (3/4; +0.0037 on split 0 alone), -0.0011 / -0.0008 in the draws. Adding columns alone moves the replay by up to
+    +-0.004 on a split, so single-split readings are not enough here.
+  - B+O160 +0.0027 (4/4), +0.0015 / +0.0024; B+OG160 +0.0037 (4/4), +0.0033 / +0.0030 (needs a second GLM-5.3 pass:
+    too slow at test time).
+  - B+O64 +0.0020 (4/4), +0.0024 / +0.0027 (k2 > 0 in 57%, mix 63%); B+OG64 +0.0020 (4/4).
+  - B+O32 +0.0002 (2/4), ~0 in the draws: 32 tokens are too few.
+  GLM pair AUC: B 0.901-0.907, perm 0.900-0.905, O160 0.915-0.920, O64 0.911-0.915. A 64-token second Flash pass at
+  cover 0.40 costs ~2,100 s by the stage's cost model. exp088c (running): the same with every head scaled to B's
+  mean entropy, to rule out a softer head as the cause. kaggle/nlm/build_qro.py: the queue-ramp fork with view O (a
+  third stage pass after GLM-5.3 when 1.25x its estimate fits before the deadline, else PB-115 alone; train features
+  shipped in the notebook from ntl-glmllpo-flash); the patched fit_and_predict_pb115 runs locally on a held-out fold
+  (scratchpad p90/test_stage_vo.py: 145 columns, fold 0 GLM pair AUC 0.930 -> 0.942).

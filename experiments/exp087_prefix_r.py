@@ -49,11 +49,25 @@ def main():
     evaluate(designs)
 
 
-def evaluate(designs):
-    """designs: {tag: train design}, REF first; each fitted and scored out of fold, then replayed."""
+def match_entropy(L, h):
+    """log_softmax(t L) with the mean entropy h (entropy falls as t grows)."""
+    from scipy.special import log_softmax
+    ent = lambda t: float(-(np.exp(log_softmax(t * L, 1)) * log_softmax(t * L, 1)).sum(1).mean())
+    lo, hi = 0.05, 20.0
+    for _ in range(60):
+        mid = np.sqrt(lo * hi)
+        lo, hi = (mid, hi) if ent(mid) > h else (lo, mid)
+    return log_softmax(np.sqrt(lo * hi) * L, 1)
+
+
+def evaluate(designs, temper=False):
+    """designs: {tag: train design, or (fitting run's design, scored run's design)}, REF first; each fitted and scored
+    out of fold, then replayed. temper: every head is first scaled to REF's mean entropy, so a design that only makes
+    the head softer or sharper reads 0."""
     y, prompts, texts = C.y, C.prompts, C.texts
     lab = list(C.LABELS)
-    print("designs:", {k: v.shape for k, v in designs.items()}, flush=True)
+    designs = {k: v if isinstance(v, tuple) else (v, v) for k, v in designs.items()}
+    print("designs:", {k: v[1].shape for k, v in designs.items()}, flush=True)
     S = E.style(texts)
     flags = (np.array([" — " in t for t in texts]), np.array(["’" in t for t in texts]), np.array(["—" in t for t in texts]))
     nlm = np.load(X.E.NLM_OOF)
@@ -71,7 +85,11 @@ def evaluate(designs):
     for seed in (None, 1, 2, 3):
         folds = prompt_folds(prompts) if seed is None else prompt_folds(prompts, seed=seed)
         ev = E.evidence_oof(S, y, folds)
-        Ls = {tag: K.ll18(folds, M, M, every) for tag, M in designs.items()}
+        Ls = {tag: K.ll18(folds, Mf, Ms, every) for tag, (Mf, Ms) in designs.items()}
+        ent = {tag: float(-(np.exp(L) * L).sum(1).mean()) for tag, L in Ls.items()}
+        print(f"folds {seed}: head mean entropy " + " ".join(f"{t} {h:.3f}" for t, h in ent.items()), flush=True)
+        if temper:
+            Ls = {tag: L if tag == REF else match_entropy(L, ent[REF]) for tag, L in Ls.items()}
         preds = {tag: run(zl, L, ev, flags) for tag, L in Ls.items()}
         ref = score(preds[REF])
         parts = []

@@ -31,3 +31,4 @@ kaggle/lightning/public/
 kaggle/member/ntl-member-*/
 # Built by kaggle/nlm/build_nlm.py
 kaggle/nlm/ntl-*/
+kaggle/nlm/rr_train_ds/

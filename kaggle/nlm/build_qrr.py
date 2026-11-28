@@ -21,7 +21,6 @@ How the stage changes (everything else is the upstream's, byte for byte):
     PYTHONPATH=src:kaggle/nlm python kaggle/nlm/build_qrr.py [fmax] [cmin]
 """
 import base64
-import gzip
 import hashlib
 import io
 import json
@@ -43,6 +42,9 @@ import build_promptrec as PR  # noqa: E402
 
 GR = ROOT / "outputs" / "glm_runs"
 STAGE = "%%writefile /kaggle/working/prefix_variant_stage.py\n"
+RR_DATASET = "omerfarukmerey/ntl-rr-train"
+RR_DIR = HERE / "rr_train_ds"
+RR_NAMES = ("flash_features.csv", "glm53_features.csv", "paired_token_features.csv")
 PAYLOAD = "if not FAST_COMMIT:\n    # ---- ours, V1 setup and checks (docs/12_v1_verosimilitud_glm.md, fase 2) ----\n"
 CUT = 160
 USERS_LINE = "    users = [a.user_template.format(n_words=len(t.split())) for t in texts]\n"
@@ -239,13 +241,19 @@ PATCHES = [
     ("    else:\n        ll = member_logp(model, feats, sel_ids)[:, [model['classes'].index(c) for c in labels]]\n", HEAD),
 ]
 
-SETUP = '''if not FAST_COMMIT and V1_ENABLED:
-    # ---- ours (exp090): R rows on the top of the GLM queue (requests by Qwen3-8B, B+RR head) ----
-    import gzip
+SETUP = '''# ---- ours (exp090): R rows on the top of the GLM queue (requests by Qwen3-8B, B+RR head) ----
+import glob, hashlib, json, os
+_rr_found = {{}}   # our RR train features (private dataset {dataset}), found by their sha256
+for _n, _sha in {files}.items():
+    for _p in sorted(glob.glob('/kaggle/input/**/{slug}/**/' + _n, recursive=True)):
+        if hashlib.sha256(open(_p, 'rb').read()).hexdigest() == _sha:
+            _rr_found[_n] = _p
+            break
+print('RR train files found:', len(_rr_found), '/ {nfiles}', flush=True)
+if not FAST_COMMIT and V1_ENABLED:
     _rr = Path('/kaggle/temp/v1_rr_train'); _rr.mkdir(parents=True, exist_ok=True)
-    for _n, (_b64, _sha) in {files}.items():
-        (_rr / _n).write_bytes(gzip.decompress(base64.b64decode(_b64)))
-        assert hashlib.sha256((_rr / _n).read_bytes()).hexdigest() == _sha, _n
+    for _n, _p in _rr_found.items():
+        (_rr / _n).write_bytes(open(_p, 'rb').read())
     _rp = V1_DIR / 'run_pipeline.py'
     _src = _rp.read_text(encoding='utf-8')
     assert _src.count({users_line!r}) == 1, 'run_pipeline.py user-turn line changed'
@@ -253,10 +261,11 @@ SETUP = '''if not FAST_COMMIT and V1_ENABLED:
     Path('/kaggle/temp/v1_promptrec.py').write_text({promptrec!r}, encoding='utf-8')
     _q = sorted(p for p in glob.glob('/kaggle/input/**/qwen-3/**/8b/**/config.json', recursive=True)
                 if json.load(open(p)).get('architectures') == ['Qwen3ForCausalLM'])
-    if _q:
+    _on = bool(_q) and len(_rr_found) == {nfiles}
+    if _on:
         V1_ENV.update(NTL_RR_TRAIN=str(_rr), NTL_RR_QWEN=os.path.dirname(_q[0]), NTL_RR_SCRIPT='/kaggle/temp/v1_promptrec.py',
                       NTL_RR_FMAX='{fmax}', NTL_RR_CMIN='{cmin}')
-    print('RR:', 'on' if _q else 'off (no Qwen3-8B)', _q[:1], sorted(p.name for p in _rr.iterdir()), flush=True)
+    print('RR:', 'on' if _on else 'off (no Qwen3-8B or train files)', _q[:1], sorted(_rr_found), flush=True)
 '''
 
 PROMPTREC_MAIN = '''
@@ -323,6 +332,18 @@ def rr_train(cut=CUT):
     return out
 
 
+def rr_files():
+    """The RR train CSVs as shipped (bytes by name); written once to RR_DIR for the private dataset, then read back
+    from there, so the notebook's sha256 values are the uploaded files'."""
+    if not all((RR_DIR / n).is_file() for n in RR_NAMES):
+        RR_DIR.mkdir(parents=True, exist_ok=True)
+        for n, df in rr_train().items():
+            (RR_DIR / n).write_bytes(df.to_csv(index=False, float_format="%.9g").encode())
+        (RR_DIR / "dataset-metadata.json").write_text(json.dumps(
+            {"title": RR_DATASET.split("/")[1], "id": RR_DATASET, "licenses": [{"name": "CC0-1.0"}]}, indent=2) + "\n")
+    return {n: (RR_DIR / n).read_bytes() for n in RR_NAMES}
+
+
 def fork(nb, name, fmax, cmin):
     cells = [dict(c) for c in nb["cells"]]
     st = [i for i, c in enumerate(cells) if c["cell_type"] == "code" and c["source"].startswith(STAGE)]
@@ -334,11 +355,9 @@ def fork(nb, name, fmax, cmin):
         s = s.replace(a, b)
     cells[st[0]] = dict(cells[st[0]], source=s)
     assert payload_file("run_pipeline.py").decode().count(USERS_LINE) == 1
-    files = {}
-    for n, df in rr_train().items():
-        raw = df.to_csv(index=False, float_format="%.9g").encode()
-        files[n] = (base64.b64encode(gzip.compress(raw, mtime=0)).decode(), hashlib.sha256(raw).hexdigest())
-    setup = SETUP.format(files=repr(files), users_line=USERS_LINE, users_rr=USERS_RR,
+    files = {n: hashlib.sha256(raw).hexdigest() for n, raw in rr_files().items()}
+    setup = SETUP.format(files=repr(files), dataset=RR_DATASET, slug=RR_DATASET.split("/")[1], nfiles=len(files),
+                         users_line=USERS_LINE, users_rr=USERS_RR,
                          promptrec=PR.PROMPTREC.format(ask=PR.ASK) + PROMPTREC_MAIN, fmax=fmax, cmin=cmin)
     cells.insert(pl[0] + 1, {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": setup})
     head = {"cell_type": "markdown", "metadata": {}, "source":
@@ -352,6 +371,7 @@ def fork(nb, name, fmax, cmin):
 def build(name, fmax, cmin):
     m = meta(name, json.loads(META.read_text(encoding="utf-8")), True)
     assert "qwen-lm/qwen-3/Transformers/8b/1" in m["model_sources"]
+    m["dataset_sources"].append(RR_DATASET)
     write(name, fork(load(), name, fmax, cmin), m)
 
 

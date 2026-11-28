@@ -2616,3 +2616,10 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   under B (TB): head 0.214-0.224, trio 0.744-0.748, pair AUC 0.893-0.900, replay **-0.0043 (0/4)**, k2 -0.0039, mix
   -0.0033. Negative, like RB: a conditioning that only one of the two models gets breaks the Flash - GLM-5.3 contrasts.
   Conditioning pays only when both read it (RR), and most as extra columns (B+RR, exp090).
+- 2026-11-28 20:40 UTC: ntl-glmllpo-flash COMPLETE (2,699 texts, 362,706 rows, 5,212 s): view O read with the deployed binary and
+  runner is bit-identical to exp051's 160-cut old-prefix Flash run (first 64 tokens: 100% of token scores identical,
+  feature |gap|/sd max 0.00) and close to exp050's 512-cut run (80% identical, p90 0.13 nats, the decode shape). So the
+  train features ntl-qro64 ships are exactly exp088e's fitting side (+0.0022 reverse cross-run). ntl-qro64 built
+  (build_qro.py 64, code sha 82a07972; shipped train features 2,699 x 25, sha-checked); its commit waits for a GPU slot
+  (ntl-qrrcheck and ntl-glmllpr160s1-glm53 queued in both). kaggle/tools/verify_commit.py: the pre-submit checks
+  (pulled code == build, submission.parquet, committed stage == build, no traceback); checked on #141's kernel: ALL OK.

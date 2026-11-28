@@ -2634,3 +2634,10 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   moves with its decode neighbours too (p90 0.14-0.17 nats); the cross-run check covers that. 1,244 s for the pass,
   mostly the cold read of the segments (seg 0 474 s). #142 (ntl-qro64, view O cut 64) submitted 22:41 UTC.
   experiments/exp090x_rr_xrun.py written for the shuffled GLM-5.3 R run (running).
+- 2026-11-28 22:50 UTC: ntl-qrr20c25's first push was refused (SaveKernel 400): the notebook was 2.4 MB with the RR train CSVs
+  embedded (largest pushed before: 1.04 MB; float32 + xz still 1.25 MB). The CSVs now ship as the private dataset
+  omerfarukmerey/ntl-rr-train (3 files, sha256 pinned in the notebook; RR off if any is missing or differs; lookup
+  tested on a fake input tree with both mount layouts, a stray flash_features.csv and a corrupted copy). Notebook
+  331 KB, only the setup cell differs from the earlier build. Commit COMPLETE 22:50 (code sha b61482dd):
+  verify_commit.py ALL OK, log "RR train files found: 3 / 3". Ready to submit once exp090x (the shuffled GLM-5.3 R
+  run) holds.

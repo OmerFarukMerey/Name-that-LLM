@@ -16,6 +16,7 @@ scores (out/<tag>_scores.npz) rebuild the 160-token features and any longer cut 
     python kaggle/glmll/build_glmll.py prefixr [glm53]  # ntl-glmllpr-flash/: exp087's prefix R (Flash; glm53 too)
     python kaggle/glmll/build_glmll.py prefixt  # ntl-glmllpt-flash/: exp089's prefix T (the request's tone only)
     python kaggle/glmll/build_glmll.py prefixo  # ntl-glmllpo-flash/: exp088's view O (stage prefix, 0.716 binary, cut 160)
+    python kaggle/glmll/build_glmll.py prefixr glm53 160 1  # ntl-glmllpr160s1-glm53/: prefix R, cut 160, rows shuffled
 
 The 512 cut makes each decode of 8 passages as long as its texts (up to 394 tokens); the stage cuts at 160, so most of
 its decodes are 8 x 173 rows. GLM-5.3 and Flash are mixture-of-experts and their per-token scores move with the decode
@@ -175,9 +176,11 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_
     datasets, pattern, n_seg = MODELS[tag]
     name = (f"ntl-glmll-{tag}" if cut == MAX_TEXT_TOKENS else f"ntl-glmll{cut}-{tag}") if seed is None else \
         f"ntl-glmll{cut}s{seed}-{tag}"
-    if prefix:
-        assert seed is None and not pool and (cut == MAX_TEXT_TOKENS or prefix_o)
+    if prefix:   # a seed only with prefix R (exp088f's cross-run check: new decode neighbours, the stage's cut)
+        assert not pool and (seed is None and (cut == MAX_TEXT_TOKENS or prefix_o) or seed is not None and prefix_r)
         name = f"ntl-glmllp{'c' if prefix_c else 'r' if prefix_r else 't' if prefix_t else 'o' if prefix_o else ''}-{tag}"
+        if seed is not None:
+            name = f"ntl-glmllpr{cut}s{seed}-{tag}"
     if pool:
         import pandas as pd
         name, datasets = f"ntl-glmllpool-{tag}", datasets + [POOL_DATASET]
@@ -206,7 +209,9 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_
               + (", with the tone named by the request ntl-promptrec reconstructed from each passage (exp089's "
                  f"prefix T: `{USER_T}`, {{rec}} = ' in a <tone> tone' or empty)" if prefix_t else "")
               + (f". Here instead (exp088's view O) the test-time stage's own prefix `{PREFIX_O}` with no user turn, "
-                 "read with that notebook's runner and binary" if prefix_o else "") + ". The three "
+                 "read with that notebook's runner and binary" if prefix_o else "")
+              + ("" if seed is None else f"; train rows shuffled (seed {seed}) before scoring, so each passage shares "
+                 "its decode with other passages than in the unshuffled run") + ". The three "
               "code files are that notebook's V1 payload, unchanged; `ntl-segrun` is its build "
               "([ntl-glm-prefix-ab](https://www.kaggle.com/code/estopadilla/ntl-glm-prefix-ab)); the GGUF segments "
               f"are jamesliebel's mirrors. Cut at {cut} tokens, so every shorter cut can be rebuilt offline.")
@@ -222,8 +227,8 @@ def build(tag, cut=MAX_TEXT_TOKENS, seed=None, pool=False, prefix=False, prefix_
                       "source": f"%%writefile /kaggle/temp/glmll/{f}\n" + code})
     run = RUN.format(tag=tag, pattern=pattern, n_seg=n_seg, max_tok=cut,
                      seed_line="" if seed is None else f"\nSEED = {seed}",
-                     shuffle=POOL.format(ids=ids) if pool else REC_RUN if prefix_r else TONE_RUN if prefix_t else
-                     "" if seed is None else SHUFFLE)
+                     shuffle=POOL.format(ids=ids) if pool else REC_RUN + ("" if seed is None else SHUFFLE) if prefix_r
+                     else TONE_RUN if prefix_t else "" if seed is None else SHUFFLE)
     cells.append({"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None,
                   "source": prefix_run(run, PREFIX_C if prefix_c else PREFIX_O if prefix_o else PREFIX716["prefix"],
                                        USER_R if prefix_r else USER_T if prefix_t else PREFIX716["user_template"])
@@ -252,6 +257,8 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["pool"]:
         for t in MODELS:
             build(t, 160, pool=True)
+    elif sys.argv[1:2] == ["prefixr"] and len(sys.argv) == 5:   # prefixr glm53 <cut> <seed>: a shuffled GLM-5.3 R run
+        build(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), prefix=True, prefix_r=True)
     elif sys.argv[1:2] == ["prefixr"]:
         for t in (["flash"] + (["glm53"] if "glm53" in sys.argv[2:] else [])):
             build(t, prefix=True, prefix_r=True)

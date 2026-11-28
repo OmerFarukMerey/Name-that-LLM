@@ -2554,3 +2554,25 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   75.6k. kaggle/tools/push_when_free_q.sh = push_when_free.sh + a guard: it pushes only while total - used - reserved
   >= MIN_FREE_S (default 4 h), so a new session cannot reach pay-to-scale even if every session runs long. It now
   pushes ntl-glmllpo-flash (the old loop gave up after 4 h of "Maximum batch GPU session count of 2 reached").
+- 2026-11-28 19:20 UTC: **exp087 RR (outputs/exp087/rr.log; ntl-glmllpr-glm53 COMPLETE ~19:10, ~2.7 h T4): both models under prefix R
+  = positive**, where Flash R alone (RB) lost 0.012. Same-run heads (ours -> ours), 4 splits: RR head 0.216-0.229,
+  trio block BA 0.775-0.790 (B 0.748-0.766), GLM pair AUC 0.919-0.922 (B 0.902-0.906), replay **+0.0025 (4/4)**,
+  k2 +0.0021 (>0 62%), mix +0.0019 (52%). With both readings conditioned on the same request the Flash - GLM-5.3
+  contrasts carry the pair again. Deploying it means a test-time Qwen3-8B request pass (~0.4 s per text on T4 x2:
+  ~650 s at cover 0.40), longer user turns (prefix 39-67 tokens) in both passes, and a head fitted on our RR train run;
+  no cross-run check exists (one RR run). exp088f (RR + view O, B + RR, same run) running. ntl-glmllpo-flash pushed
+  by push_when_free_q.sh and RUNNING (GPU 24.0k used + 42.6k reserved of 75.6k).
+  Board: LB CSV teams at 0.731-0.734 today (young1028 0.734, YutaOzaki 0.733, kwa 0.733, Kevin Arvai 0.731, BoW
+  0.731); ozertuu/0-730-residual-sibling-gating-pb115-hybrid (18:48, titled "0.731+ | Residual Sibling Gating + PB115
+  Tri-Head (Alpha 0.55 -> 0.65)": LR + LGB + Platt RBF-SVC head, sibling residual, all-GLM-out guard; restructured
+  cells). The API returns no Code-tab scores and the browser is not connected, so the share bar is taken as > 0.731
+  until it can be read.
+- 2026-11-28 19:34 UTC: **exp088f (experiments/exp088f_rr_view_o.py, outputs/exp088f/run.log; same run, entropy-matched)**: replay vs B
+  over 4 splits / k2 / mix: B+O64 +0.0019 (4/4), +0.0022 / +0.0022; RR +0.0026 (4/4), +0.0021 / +0.0019; RR+O64 +0.0022
+  (4/4), +0.0022 / +0.0022 (view O adds nothing on top of RR: both are a second conditioning of the same text);
+  **B+RR (PB-115 under B and under R side by side, 230 columns) +0.0059 (4/4), k2 +0.0073 (>0 78%), mix +0.0073
+  (75%)**, GLM pair AUC 0.932-0.935 (B 0.902-0.906). The largest head lever of the GLM stage so far, but it needs a
+  Qwen3-8B request pass plus a second Flash and GLM-5.3 pass at test time (~3.3 h at cover 0.40, more than the ~1.7 h
+  slack), and it has no cross-run check (one GLM-5.3 R run; GLM-5.3 moves with its decode neighbours, Flash does not).
+  Next: a shuffled GLM-5.3 R run (decode neighbours as on the test) for a cross-run check, and a replay where R is read
+  only on the top of the queue that fits the slack (B+RR head there, PB-115 elsewhere).

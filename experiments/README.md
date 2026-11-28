@@ -2440,3 +2440,31 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
 - 2026-11-28 08:15 UTC: board: lightningv08's "0.728 | Qwen3.8-27B + PB115 Queue Ramp" (team 0.727 -> 0.728; slug renamed from
   0-727-qwen3-8-27b-pb115-hybrid-sibling-odds) = mathleteutd's queue ramp with one change, GSQ share 0.0325 -> 0.04:
   0.730 -> 0.728. Third negative read for GSQ 4% (areebbb -0.005 twice); the peak stays at 3.25-3.5%. No lever.
+- 2026-11-28 09:49 UTC: user: "continue experimenting, you have MPS here and Kaggle GPU on the platform, use as much as you can, try
+  to beat it". GPU quota reset (0 / 75,600 s, TPU 0 / 72,000 s, refresh 12-05); deadline 2027-01-13.
+  - Where the Code-tab top still loses (queue-ramp replay, lumi->ours, default folds; scratchpad p89/errors.py):
+    stack 0.6465 -> 0.6883. Gemini flash 3.7 <-> 3.8 47 each way + 3.7 -> 3.6 27 (~145 in the trio); the GPT-5.5 / 5.6
+    block ~150; claude-fable-5 <-> the GLM pair ~65; kimi-k3 -> gpt-5.5 22. 511 errors within a family, 330 across.
+  - **#137's Kimi-K3 stage most likely ran** (new reading of the score timing): wait_scores polls every 300 s and saw
+    0.719 at 23:13, so the hidden rerun took 8.05-8.15 h with queue; #138 (the same 0.720 base, no K3) took 7.7 h
+    although #137 had GSQ off and a 20% GLM cap. The ~1.5 h extra is the K3 stage reading its ~400 texts (~10%). So K3
+    at exp076's +0.006-0.009 OOF coverage read 0.719 on the board (the base's band 0.719-0.721): no lever.
+  - **exp086** (experiments/exp086_sibling_ll_blocks.py, outputs/exp086/run.log): does any likelihood we hold separate
+    the confused siblings? Oracle-family test: rows of one block, prompt folds, an LR on the stack's own block
+    log-probs vs the same LR with a source's per-text features added (C 0.05 / 0.3). Sources: GLM-5.3 + Flash under
+    prefix B (PB-115 columns), Flash old prefix, Qwen3-4B-Base, Qwen3.8-27B, Kimi-Linear, gpt-oss-20b, Kimi-K3.
+    - Gemini flash trio / 3.7 vs 3.8, GPT-5.5 / 5.6 block, GPT-5.6 trio, Claude 5: every source -0.07 to +0.02,
+      mostly < 0 (intervals across 0 or below); sources alone 0.30-0.58 within the block (3.7 vs 3.8 at 0.51-0.58).
+    - claude-fable-5 vs the GLM pair: the GLM pair +0.28 (0.50 -> 0.78), Flash old prefix +0.06, the rest ~0.
+    - kimi vs gpt-5.5: K3 +0.023 [-0.015, +0.069] at C 0.05, -0.003 at 0.3.
+    So no open model's likelihood carries non-GLM sibling evidence (a Gemma likelihood for the flash trio is not
+    worth the GPU); the GLM pair's own block is the only place conditioning can pay.
+  - **exp087 started: prefix R**, a request-conditioned GLM likelihood. The prompts are topic + tone requests ("a
+    poetic paragraph about the Voyager Golden Record"); prefix B gives GLM only the length. kaggle/glmll/build_promptrec.py
+    -> ntl-promptrec (pushed 09:46): Qwen3-8B (the instruct model the public pipeline attaches, so a test-time stage can
+    use it), thinking off, greedy, reconstructs each train passage's request from the passage alone. build_glmll.py
+    prefixr -> ntl-glmllpr-flash (Flash under "<request> Write a single paragraph of about N words, with no title or
+    headings.", the runner's per-text user turn patched to fill {rec}; the prefix / prefixc kernels rebuild
+    byte-identical). experiments/exp087_prefix_r.py: heads ours -> ours on B / CB (prefix C, the null control) / RB /
+    RR, head alone and the queue-ramp replay. MPS note: batched left-padded generation breaks on MPS (rows decode to
+    "!!!"); CPU fp32 is fine, so the kernel redoes any such row unpadded.

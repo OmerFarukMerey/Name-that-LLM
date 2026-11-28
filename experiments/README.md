@@ -2437,3 +2437,6 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   code twice 0.718 -> 0.718, 0.720 -> 0.719, 0.726 -> 0.728; best single change +0.001, the 25% legacy pool on the 0.728
   code; it confirms the 0.001-0.003 noise floor, no lever); mizeroluckygall "GLM Queue Ramp & Sibling Residuals" = the
   queue ramp verbatim (only the input check and report fields differ). No lever, slots held.
+- 2026-11-28 08:15 UTC: board: lightningv08's "0.728 | Qwen3.8-27B + PB115 Queue Ramp" (team 0.727 -> 0.728; slug renamed from
+  0-727-qwen3-8-27b-pb115-hybrid-sibling-odds) = mathleteutd's queue ramp with one change, GSQ share 0.0325 -> 0.04:
+  0.730 -> 0.728. Third negative read for GSQ 4% (areebbb -0.005 twice); the peak stays at 3.25-3.5%. No lever.

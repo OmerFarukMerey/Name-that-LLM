@@ -2655,3 +2655,8 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   f 0.40 +0.0067 / +0.0055, R96 f 0.30 (1.2x the time) +0.0086 / +0.0048: no cut wins both ways, R160 is the robust
   one. f above the B cover adds nothing (c 0.25: f 0.30 = f 0.40; R rows outside the cover are unused). R160 f 0.30 vs
   f 0.20 +0.0012 / +0.0011 at c 0.40: a larger R share pays a little if the hidden run has the time.
+- 2026-11-29 02:03 UTC: exp090z (outputs/exp090z/{fwd,rev}.log): RR (#143) and view O (#142) do not stack. Cross-run, cover 0.40,
+  f 0.20: RR +0.0060 / +0.0063; B+RR on the top + B+O64 on the rest +0.0061 / +0.0062; B+RR+O64 on the top + B+O64 on
+  the rest +0.0057 / +0.0071 (draws +0.0002 to +0.0008 over RR). O64 alone +0.0020 / +0.0022 on the whole queue, so
+  view O's gain sits in the top of the queue, which RR covers. A combined notebook would spend R time for ~+0.0003:
+  not built.

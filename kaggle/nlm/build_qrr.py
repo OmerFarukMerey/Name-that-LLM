@@ -15,8 +15,9 @@ How the stage changes (everything else is the upstream's, byte for byte):
     of run_pipeline.py, inert without NTL_REC_ROWS). The runner's shrink keeps a prefix of its input, so a slow
     pass drops R rows before any B row.
   - head: rows read both ways get the B+RR head (train: the upstream's PB-115 features + our RR train runs,
-    ntl-glmllpr-{flash,glm53}, at the stage's cut, shipped inside the notebook), entropy-matched on those rows to
-    PB-115; every other row keeps PB-115. Any failure on the R side leaves the upstream's PB-115 path.
+    ntl-glmllpr-{flash,glm53}, at the stage's cut, in the dataset omerfarukmerey/ntl-rr-train, sha256-pinned),
+    entropy-matched on those rows to PB-115; every other row keeps PB-115. Any failure on the R side (missing or
+    changed train files included) leaves the upstream's PB-115 path.
 
     PYTHONPATH=src:kaggle/nlm python kaggle/nlm/build_qrr.py [fmax] [cmin]
 """

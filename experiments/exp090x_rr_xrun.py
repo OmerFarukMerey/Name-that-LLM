@@ -1,11 +1,11 @@
 """exp090x: does exp090's partial R (the top f of the GLM queue read again after the reconstructed request, B+RR head
 entropy-matched to B; replay +0.005, same run) survive a new GLM-5.3 run? Fitted and scored as the fork deploys it:
   fitted on  lumibee's prefix-B run (the payload's PB-115 train features) + our prefix-R run (ntl-glmllpr-{flash,glm53})
-  scored on  our prefix-B run (ntl-glmllp)              + R: the same Flash reading (deterministic up to decode shape)
-             and the shuffled GLM-5.3 R run (ntl-glmllpr160s1-glm53: new decode neighbours for every text)
+  scored on  our prefix-B run (ntl-glmllp)              + R: the shuffled R runs (ntl-glmllpr160s1-{flash,glm53}:
+             new decode neighbours for every text); "trainflash" keeps the fitting run's Flash R reading
 Pairs (cover, f) against the upstream's 0.40 / 0, as exp088h; replay over 4 splits and k2 / mix draws.
 
-    python experiments/exp090x_rr_xrun.py [reverse] [same]
+    python experiments/exp090x_rr_xrun.py [reverse] [same] [trainflash]
 reverse: fitted on the scored side and scored on the fitting side; same: our runs on both sides (exp088h's setup with
 the s1 GLM-5.3 R run in place of the first), a control
 """
@@ -34,7 +34,10 @@ def main():
     M_l, _ = C.lumi_design(LUMI)
     M_o, _ = C.run_design(GR / "dl_glmllp_flash/out", GR / "dl_glmllp_glm53/out")
     R_a, _ = C.run_design(GR / "dl_glmllpr_flash/out", GR / "dl_glmllpr_glm53/out")
-    R_b, _ = C.run_design(GR / "dl_glmllpr_flash/out", GR / "dl_ntl_glmllpr160s1_glm53/out")
+    fs1 = GR / "dl_ntl_glmllpr160s1_flash/out"   # the shuffled Flash R run, when it is in (else the train run's Flash)
+    fs1 = fs1 if (fs1 / "flash_scores.npz").is_file() and "trainflash" not in sys.argv[1:] else GR / "dl_glmllpr_flash/out"
+    print("scored-side R Flash:", fs1.parent.name, flush=True)
+    R_b, _ = C.run_design(fs1, GR / "dl_ntl_glmllpr160s1_glm53/out")
     print(f"R design, run a vs s1: median |diff| {np.median(np.abs(R_a - R_b)):.4f}, "
           f"columns identical {np.mean((R_a == R_b).all(0)):.2f}", flush=True)
     fitB, scB, fitBR, scBR = M_l, M_o, np.hstack([M_l, R_a]), np.hstack([M_o, R_b])

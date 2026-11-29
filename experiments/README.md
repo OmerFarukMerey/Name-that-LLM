@@ -2641,3 +2641,11 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   331 KB, only the setup cell differs from the earlier build. Commit COMPLETE 22:50 (code sha b61482dd):
   verify_commit.py ALL OK, log "RR train files found: 3 / 3". Ready to submit once exp090x (the shuffled GLM-5.3 R
   run) holds.
+- 2026-11-29 01:25 UTC: **exp090x cross-run: partial R holds on new GLM runs** (outputs/exp090x/{fwd,rev}.log). Shuffled R runs
+  ntl-glmllpr160s1-flash (5,700 s) and -glm53 (11,353 s), all 2,699 texts; vs the first R runs only 0.7% of Flash
+  token scores identical (p90 0.18 nats), R design median |diff| 0.015. Forward (fitted on lumibee's B + our first R
+  runs, scored on our B + the shuffled R runs, as deployed) vs the upstream's c 0.40 / f 0: **c 0.40 f 0.20 +0.0060,
+  c 0.25 f 0.20 +0.0050, f 0.15 +0.0043-0.0053, f 0.10 +0.0021, f 0.40 +0.0073, every cell 4/4 splits**; k2 draws
+  +0.0046-0.0059 (>0 69-74%), mix +0.0045-0.0071. Reverse: c 0.40 f 0.20 +0.0063, c 0.25 f 0.20 +0.0052, all 4/4;
+  k2 +0.0050-0.0072, mix +0.0035-0.0065. = the same-run exp088h (+0.0058 / +0.0045), so the B+RR head's gain is not
+  the fitting run's GLM noise. ntl-qrr20c25 v1 submitted as #143 (01:25 UTC).

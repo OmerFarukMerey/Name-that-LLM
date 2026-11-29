@@ -2700,3 +2700,7 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   B+RR+Q +0.0062 / +0.0035; B+RR+Q on the top + B+Q on the rest +0.0072 / +0.0040 (draws +0.0069-0.0076 / +0.0057-0.0060
   vs RR +0.0058-0.0071 / +0.0065-0.0072). Unstable across sides and below RR in reverse: dropped (as exp050 found
   outside the GLM rows).
+- 2026-11-29 05:43 UTC: exp090r (experiments/exp090r_rr_strength.py, outputs/exp090x/r_{fwd,rev}.log): the update's strength on the reread rows
+  only (cover 0.40, f 0.20, cross-run): hybrid alpha 0.30-0.60, blend W 1.2-2.1, B+RR entropy target x0.8 / x0.9 of
+  PB-115's, all within +-0.0005 of #143's settings (alpha 0.50, W 1.5, x1.0: +0.0060 / +0.0063) in replay and draws,
+  no direction consistent across sides. #143 sits on the plateau.

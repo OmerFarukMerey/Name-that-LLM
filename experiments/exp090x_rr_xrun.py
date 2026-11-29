@@ -5,7 +5,7 @@ entropy-matched to B; replay +0.005, same run) survive a new GLM-5.3 run? Fitted
              new decode neighbours for every text); "trainflash" keeps the fitting run's Flash R reading
 Pairs (cover, f) against the upstream's 0.40 / 0, as exp088h; replay over 4 splits and k2 / mix draws.
 
-    python experiments/exp090x_rr_xrun.py [reverse] [same] [trainflash]
+    python experiments/exp090x_rr_xrun.py [reverse] [same] [trainflash] [grid2]
 reverse: fitted on the scored side and scored on the fitting side; same: our runs on both sides (exp088h's setup with
 the s1 GLM-5.3 R run in place of the first), a control
 """
@@ -28,6 +28,9 @@ X, B, E = C.X, C.B, C.E
 GR = C.R / "outputs" / "glm_runs"
 LUMI = C.R / "outputs" / "pb115_lumibee"
 SETS = [(0.40, 0.10), (0.40, 0.15), (0.40, 0.20), (0.35, 0.20), (0.30, 0.20), (0.25, 0.20), (0.25, 0.15), (0.40, 0.40)]
+# grid2: the planner's trade at the R cap 0.30 vs 0.20 (time ~ 4.8 c + 5.7 f per text: B read, R read + request)
+SETS2 = [(0.40, 0.20), (0.35, 0.20), (0.40, 0.30), (0.35, 0.30), (0.30, 0.30), (0.35, 0.25), (0.30, 0.25),
+         (0.27, 0.27)]
 
 
 def main():
@@ -60,6 +63,7 @@ def main():
     every = np.ones(len(y), bool)
     run = lambda z, L, ev, fl, c=0.40: C.pipeline(z, Q.update(z, L, B.m3_from_ll18(L), 0.50, True, h0, c), ev, fl, "broad",
                                                   True)
+    SETS = SETS2 if "grid2" in sys.argv[1:] else globals()["SETS"]
     acc, keep0 = {}, None
     for seed in (None, 1, 2, 3):
         folds = prompt_folds(prompts) if seed is None else prompt_folds(prompts, seed=seed)

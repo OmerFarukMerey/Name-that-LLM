@@ -2660,3 +2660,8 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   the rest +0.0057 / +0.0071 (draws +0.0002 to +0.0008 over RR). O64 alone +0.0020 / +0.0022 on the whole queue, so
   view O's gain sits in the top of the queue, which RR covers. A combined notebook would spend R time for ~+0.0003:
   not built.
+- 2026-11-29 02:21 UTC: exp090w (outputs/exp090w/{fwd,rev}.log): the reread needs both models. Cross-run, cover 0.40: B+RR f 0.20
+  +0.0060 / +0.0063; extra columns from one model's reread only: R Flash (24 + contrasts vs B Flash) f 0.20 +0.0020 /
+  +0.0019, f 0.40 +0.0025 / +0.0022, draws +0.000 to +0.001; R GLM-5.3 f 0.40 +0.0029 / +0.0025, draws +0.002 to
+  +0.003. A Flash-only reread (~37% of the cost, so ~2.5x the texts) is worth less than half of B+RR at f 0.20: the
+  gain is in the paired Flash / GLM-5.3 contrasts under the request.

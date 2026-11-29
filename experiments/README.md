@@ -2704,3 +2704,10 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   only (cover 0.40, f 0.20, cross-run): hybrid alpha 0.30-0.60, blend W 1.2-2.1, B+RR entropy target x0.8 / x0.9 of
   PB-115's, all within +-0.0005 of #143's settings (alpha 0.50, W 1.5, x1.0: +0.0060 / +0.0063) in replay and draws,
   no direction consistent across sides. #143 sits on the plateau.
+- 2026-11-29 05:49 UTC: **exp091 prefix X started**: R with the request's tone / style clause cut (kaggle/glmll/build_glmll.py prefixx;
+  "Describe dark energy in a poetic and philosophical tone." -> "Describe dark energy."). 88% of Qwen3-8B's requests name a
+  tone, which is the request model's reading of the passage's own style; topic-only requests are closer to what every
+  author of a prompt answered (2,485 of 2,699 changed; 2,316 -> 1,801 distinct requests). Both models must read it
+  (exp089: one-model conditioning breaks the contrasts). ntl-glmllpx160-glm53 and -flash pushed (cut 160, train order,
+  ~17k s of the ~25.5k s free GPU quota by the internal quota API), QUEUED. Plan: B+RX vs B+RR (each R run fitted and
+  scored on itself, B cross-run), and B+RR+RX; a fork only if RX beats RR both ways and #143 transfers.

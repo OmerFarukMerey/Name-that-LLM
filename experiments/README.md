@@ -2684,3 +2684,9 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   side (as deployed) +0.0060 / +0.0063, on the scored run +0.0078 / +0.0058, on both +0.0069 / +0.0050 (draws +0.0075 /
   +0.0063 vs deployed +0.0058-0.0071 / +0.0065-0.0072). No systematic run shift (same-run fitting is not better both
   ways), so #143's head should not lose on the hidden run; a third train run for stacking is not worth GPU.
+- 2026-11-29 05:17 UTC: exp090t (experiments/exp090t_rr_which.py, outputs/exp090x/t_{fwd,rev}.log): which passages get the R reading (decided
+  from the stack before the GLM passes), cover 0.40, f 0.20, cross-run fwd / rev: top of the queue (#143) +0.0060 /
+  +0.0063; the stack's most uncertain 3-way GLM split in the cover (99% the same rows) +0.0067 / +0.0070, draws equal;
+  queue positions shifted down 5% +0.0062 / +0.0066, 10% +0.0051 / +0.0053, 15% +0.0020 / +0.0013; the bottom f of the
+  cover +0.0013 / +0.0010; the closest glm-5.3 vs Flash odds in the top 0.30 +0.0038 / +0.0035. The reread pays in the
+  most GLM-like passages only; #143's rule stays.

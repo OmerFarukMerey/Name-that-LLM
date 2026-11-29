@@ -2711,3 +2711,4 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   (exp089: one-model conditioning breaks the contrasts). ntl-glmllpx160-glm53 and -flash pushed (cut 160, train order,
   ~17k s of the ~25.5k s free GPU quota by the internal quota API), QUEUED. Plan: B+RX vs B+RR (each R run fitted and
   scored on itself, B cross-run), and B+RR+RX; a fork only if RX beats RR both ways and #143 transfers.
+- 2026-11-29 09:22 UTC: **#142 (ntl-qro64, view O cut 64) scored 0.726**, -0.004 vs the upstream's 0.730 (and -0.003 vs #141's 0.729). exp088's +0.002 cross-run (fwd and rev) did not reach the board; a third GLM pass on the selected rows is out. #143 (B+RR reread) pending. exp091's topic-only runs (ntl-glmllpx160-*) completed 09:21 UTC; exp091 forward / reverse running.

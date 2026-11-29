@@ -2665,3 +2665,9 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   +0.0019, f 0.40 +0.0025 / +0.0022, draws +0.000 to +0.001; R GLM-5.3 f 0.40 +0.0029 / +0.0025, draws +0.002 to
   +0.003. A Flash-only reread (~37% of the cost, so ~2.5x the texts) is worth less than half of B+RR at f 0.20: the
   gain is in the paired Flash / GLM-5.3 contrasts under the request.
+- 2026-11-29 04:24 UTC: exp090x grid2 (outputs/exp090x/grid2_{fwd,rev}.log): the planner's R cap 0.30 vs the deployed 0.20, cross-run. Time per
+  test text ~ 4.8 c + 5.7 f s (B read, R read + request). Replay fwd / rev vs the upstream c 0.40: (0.40, 0.20) +0.0060 /
+  +0.0063 (#143); at about its time (0.30, 0.30) +0.0065 / +0.0069, (0.35, 0.25) +0.0066 / +0.0075; with more time
+  (0.40, 0.30) +0.0072 / +0.0074; at (0.35, 0.20)'s time (0.27, 0.27) +0.0063 / +0.0070 vs +0.0058 / +0.0061. All 4/4,
+  k2 / mix draws agree (+0.0005-0.0016 over (0.40, 0.20)). With FMAX 0.30 the planner would land near (0.29, 0.29) on
+  #143's budget: about +0.0005 OOF, ~+0.0003 on the board. Below run noise; not built until #143 scores.

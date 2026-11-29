@@ -2690,3 +2690,13 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   queue positions shifted down 5% +0.0062 / +0.0066, 10% +0.0051 / +0.0053, 15% +0.0020 / +0.0013; the bottom f of the
   cover +0.0013 / +0.0010; the closest glm-5.3 vs Flash odds in the top 0.30 +0.0038 / +0.0035. The reread pays in the
   most GLM-like passages only; #143's rule stays.
+- 2026-11-29 05:34 UTC: where the reread pays (scratchpad p92/rr_confusion.py, fwd, folds None): the top 0.20 of the queue holds 122 of 149
+  claude-fable-5 passages, 129 glm-5.3, 136 Flash, ~110 other Claude, 33 kimi-k3. Recall B -> B+RR: fable 0.463 ->
+  0.517 (base pipeline 0.470), opus-4-8 0.687 -> 0.720 (base 0.727), glm-5.3 0.753 -> 0.787, Flash 0.773 -> 0.787; 72
+  rows change, 35 fixed (20 that B called GLM), 13 broken. The reread mostly undoes the B head's false GLM calls on Claude.
+- 2026-11-29 05:34 UTC: exp090s (experiments/exp090s_rr_ref.py, outputs/exp090x/s_{fwd,rev}.log): Qwen3-4B-Base (attached to the notebook;
+  ntl-refll's train run) as a third reader in the heads, 61 columns (its PB-115 single-model + extra columns, GLM - ref
+  contrasts on 8 features). Cover 0.40, fwd / rev: B+Q on the cover +0.0008 / +0.0001; RR f 0.20 +0.0060 / +0.0063;
+  B+RR+Q +0.0062 / +0.0035; B+RR+Q on the top + B+Q on the rest +0.0072 / +0.0040 (draws +0.0069-0.0076 / +0.0057-0.0060
+  vs RR +0.0058-0.0071 / +0.0065-0.0072). Unstable across sides and below RR in reverse: dropped (as exp050 found
+  outside the GLM rows).

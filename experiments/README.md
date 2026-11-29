@@ -2649,3 +2649,9 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   +0.0046-0.0059 (>0 69-74%), mix +0.0045-0.0071. Reverse: c 0.40 f 0.20 +0.0063, c 0.25 f 0.20 +0.0052, all 4/4;
   k2 +0.0050-0.0072, mix +0.0035-0.0065. = the same-run exp088h (+0.0058 / +0.0045), so the B+RR head's gain is not
   the fitting run's GLM noise. ntl-qrr20c25 v1 submitted as #143 (01:25 UTC).
+- 2026-11-29 01:47 UTC: exp090y (outputs/exp090y/{fwd,rev}.log): a shorter R reading for more R texts, cross-run as exp090x. An R
+  row (prefix with request ~47 tokens + text, mean 121 tokens) cut at 96 / 64 / 48 costs 0.80 / 0.66 / 0.56 of one
+  at 160. At equal time vs the deployed R160 f 0.20 (+0.0060 fwd / +0.0063 rev): R64 f 0.30 +0.0062 / +0.0046, R48
+  f 0.40 +0.0067 / +0.0055, R96 f 0.30 (1.2x the time) +0.0086 / +0.0048: no cut wins both ways, R160 is the robust
+  one. f above the B cover adds nothing (c 0.25: f 0.30 = f 0.40; R rows outside the cover are unused). R160 f 0.30 vs
+  f 0.20 +0.0012 / +0.0011 at c 0.40: a larger R share pays a little if the hidden run has the time.

@@ -2671,3 +2671,9 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   (0.40, 0.30) +0.0072 / +0.0074; at (0.35, 0.20)'s time (0.27, 0.27) +0.0063 / +0.0070 vs +0.0058 / +0.0061. All 4/4,
   k2 / mix draws agree (+0.0005-0.0016 over (0.40, 0.20)). With FMAX 0.30 the planner would land near (0.29, 0.29) on
   #143's budget: about +0.0005 OOF, ~+0.0003 on the board. Below run noise; not built until #143 scores.
+- 2026-11-29 04:56 UTC: exp090v (experiments/exp090v_rr_gain.py, outputs/exp090x/v_{fwd,rev}.log): per-token request gain does not add. PB-115's
+  35 paired-token columns computed between each model's R and B readings of the same text tokens (70 columns; our B
+  run's tokens on both sides, B / R columns cross-run as exp090x). Cover 0.40, fwd / rev: B+RR f 0.20 +0.0060 / +0.0063,
+  B+RR+G f 0.20 +0.0065 / +0.0055, f 0.30 +0.0080 / +0.0072 vs B+RR f 0.30 +0.0072 / +0.0074; draws B+RR+G below B+RR
+  both ways (k2 -0.001, mix -0.0004 to -0.0008). Gain columns alone (B+G) +0.0042 / +0.0027: they carry part of RR's
+  signal, nothing beyond it.

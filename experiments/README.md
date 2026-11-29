@@ -2677,3 +2677,10 @@ own refit (0.262 vs 0.258, exp065), so this is not a feature mismatch; our refit
   B+RR+G f 0.20 +0.0065 / +0.0055, f 0.30 +0.0080 / +0.0072 vs B+RR f 0.30 +0.0072 / +0.0074; draws B+RR+G below B+RR
   both ways (k2 -0.001, mix -0.0004 to -0.0008). Gain columns alone (B+G) +0.0042 / +0.0027: they carry part of RR's
   signal, nothing beyond it.
+- 2026-11-29 05:09 UTC: exp090u (experiments/exp090u_rr_stack_runs.py, outputs/exp090x/u_{fwd,rev}.log): heads fitted on two GLM runs stacked
+  (each training text twice; LR penalty per text kept, LightGBM min_child_samples x2) do not help. Scored on our B +
+  shuffled R runs (rev: lumibee B + first R runs), vs the upstream B head fitted on the other side, cover 0.40, R f 0.20:
+  B head fitted on the scored run +0.0013 / -0.0018, on both runs -0.0002 / -0.0012 (draws ~0); B+RR fitted on the other
+  side (as deployed) +0.0060 / +0.0063, on the scored run +0.0078 / +0.0058, on both +0.0069 / +0.0050 (draws +0.0075 /
+  +0.0063 vs deployed +0.0058-0.0071 / +0.0065-0.0072). No systematic run shift (same-run fitting is not better both
+  ways), so #143's head should not lose on the hidden run; a third train run for stacking is not worth GPU.

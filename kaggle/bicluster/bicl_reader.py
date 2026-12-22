@@ -113,6 +113,74 @@ def _layers_of(model):
     return model.layers if hasattr(model, "layers") else model.model.layers
 
 
+def ensure_bitsandbytes(log=print):
+    """bitsandbytes for the 4-bit readers: the image's own, else the wheel shipped with the public 27B reader assets."""
+    try:
+        import bitsandbytes  # noqa: F401
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    import glob
+    import subprocess
+    import sys
+
+    wheels = sorted(glob.glob("/kaggle/input/**/bitsandbytes*.whl", recursive=True))
+    assert wheels, "no bitsandbytes wheel among the inputs"
+    target = "/kaggle/temp/bicl-bnb"
+    subprocess.run([sys.executable, "-m", "pip", "install", "--no-index", "--no-deps", "--disable-pip-version-check",
+                    "--quiet", "--target", target, wheels[-1]], check=True)
+    sys.path.insert(0, target)
+    import bitsandbytes  # noqa: F401
+
+    log("  bicl: bitsandbytes installed from", wheels[-1])
+
+
+def load_model_4bit(path, log=print):
+    """NF4 over two GPUs (half of the layers on each); the LoRA is added at run time, see attach_lora."""
+    from transformers import AutoConfig, AutoModel, BitsAndBytesConfig
+
+    ensure_bitsandbytes(log)
+    cfg = AutoConfig.from_pretrained(path)
+    tc = cfg.text_config if hasattr(cfg, "text_config") else cfg
+    nl = tc.num_hidden_layers
+    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.float16,
+                           bnb_4bit_use_double_quant=False)
+    two = torch.cuda.device_count() >= 2
+    dmap = {"embed_tokens": 0, "rotary_emb": 0, "embed_dropout": 0, "norm": 1 if two else 0}
+    dmap.update({f"layers.{i}": (0 if (i < nl // 2 or not two) else 1) for i in range(nl)})
+    model = AutoModel.from_pretrained(path, quantization_config=q, device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
+    model.eval()
+    log("  bicl base (NF4)", type(model).__name__, "layers", nl, "gpu GiB",
+        [round(torch.cuda.memory_allocated(i) / 2**30, 2) for i in range(torch.cuda.device_count())])
+    return model
+
+
+def attach_lora(model, adapter_file, scale):
+    """Run-time LoRA on quantised linears: out + scale * B(A x)."""
+    sd = load_file(adapter_file)
+    mods = dict(model.named_modules())
+    n = 0
+    for k in sorted(sd):
+        if ".lora_A." not in k:
+            continue
+        name = k.split(".lora_A.")[0].replace("base_model.model.", "", 1)
+        if name not in mods and ("model." + name) in mods:
+            name = "model." + name
+        mod = mods[name]
+        dev = next(mod.parameters()).device
+        A = sd[k].to(dev, torch.float16)
+        B = sd[k.replace(".lora_A.", ".lora_B.")].to(dev, torch.float16)
+        assert A.shape[1] == mod.in_features and B.shape[0] == mod.out_features, name
+
+        def hook(m, args, out, A=A, B=B):
+            x = args[0]
+            return out + (F.linear(F.linear(x.to(A.dtype), A), B) * scale).to(out.dtype)
+
+        mod.register_forward_hook(hook)
+        n += 1
+    return n
+
+
 def load_model(path, log=print):
     """fp16 over two GPUs, half of the layers on each, the embedding table on the CPU."""
     from accelerate.hooks import AlignDevicesHook, add_hook_to_module, remove_hook_from_module
@@ -241,7 +309,7 @@ class Reader:
             mask[a:b, a:b] = True
         _TLS.spans, _TLS.cap, _TLS.held = spans, {}, None
         cap = _TLS.cap
-        emb = self.model.embed_tokens(torch.tensor([ids]))
+        emb = self.model.embed_tokens(torch.tensor([ids], device=self.model.embed_tokens.weight.device))
         _TLS.mask = mask[None, None]
         try:
             self.model(inputs_embeds=emb.to(self.dev), position_ids=torch.tensor([pos], device=self.dev))
@@ -276,10 +344,14 @@ def predict(spec, texts, groups, log=print):
     clusters = make_clusters(groups, n_tok, spec.get("max_k", 4), spec.get("max_cluster_tokens", 1280))
     lengths = [len(cfg["header_ids"]) + sum(n_tok[i] + len(cfg["open_ids_list"][0]) + len(cfg["close_ids"]) for i in cl)
                for cl in clusters]
-    packs = make_packs(lengths, spec.get("pack_tokens", 1280))
+    packs = make_packs(lengths, spec.get("pack_tokens", 2048 if spec.get("quant_4bit") else 1280))
     install()
-    model = load_model(spec["path"], log)
-    n = merge_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
+    if spec.get("quant_4bit"):
+        model = load_model_4bit(spec["path"], log)
+        n = attach_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
+    else:
+        model = load_model(spec["path"], log)
+        n = merge_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
     log(f"  bicl {spec['name']}: {n} LoRA pairs merged, {len(clusters)} clusters in {len(packs)} packs, "
         f"{sum(lengths)} tokens, load {time.time() - t0:.0f} s")
     reader = Reader(model, cfg, heads)

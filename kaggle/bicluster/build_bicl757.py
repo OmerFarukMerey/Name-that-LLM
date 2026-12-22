@@ -214,7 +214,9 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 '''
 
 
-def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, **knobs):
+def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, **knobs):
+    """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
+    already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
     cells = [dict(c) for c in nb["cells"]]
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
@@ -247,8 +249,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     worker = "%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")
     mounts = one(cells, "# File lists and sizes were checked against this set of 41 Kaggle inputs on CPU.")
     assert mounts < inf < run
-    for at, new in sorted([(run + 1, [code(SMOKE)]), (inf, [code(reader), code(worker)]), (mounts + 1, [code(specs)])],
-                          reverse=True):
+    for at, new in sorted([(run + 1, [code(SMOKE)] if smoke else []), (inf, [code(reader), code(worker)]),
+                           (mounts + 1, [code(specs)])], reverse=True):
         cells[at:at] = new
     head = cells[0]
     assert head["cell_type"] == "markdown"

@@ -1,0 +1,108 @@
+"""exp096: further Bi-Cluster readers on the rows and prompt groups of an earlier fresh evaluation.
+
+ntl-fresheval-s3 saved every member's terms and the pipeline's prompt groups for 1,460 fresh rows. This kernel rebuilds
+the same test file (same seed), checks it against that run's ids and labels, and runs more readers through
+bicl_worker.py on the same groups, so their terms join the saved ones offline (experiments/exp095_fresh_blend.py).
+Each reader is first checked on train rows its checkpoint saw (3 prompts, clusters of 4).
+
+    PYTHONPATH=src:kaggle/nlm:kaggle/bicluster python kaggle/bicluster/build_readereval.py mistral [gemma olmo ...]
+"""
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nlm"))
+from build_fresheval import FRESH  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+DOCKER = "gcr.io/kaggle-private-byod/python@sha256:2757e0c7d1e0a9cb43da657b97e223c321a98f5014bdf64f44f2f6b083ad2b2f"
+SEED, SOURCE = 3, "omerfarukmerey/ntl-fresheval-s3"
+# tag -> (reader name, checkpoint folder in stupidxie/ntl-v24-assets, Kaggle model, folder name to find it by, 4-bit)
+READERS = {
+    "mistral": ("bicl_mistral", "cluster_mistral24b_soup_v20_v18r_final",
+                "mistral-ai/mistral-small-24b/Transformers/mistral-small-24b-base-2501/1", "mistral-small-24b-base-2501", True),
+    "gemma": ("bicl_gemma", "cluster_gemma4_31b_soup3_v21r_final", "google/gemma-4/Transformers/gemma-4-31b/1", "gemma-4-31b", True),
+    "olmo": ("bicl_olmo", "cluster_olmo32b_v22clean_448_final",
+             "esthermaria/olmo-3-1-32b-instruct/Transformers/32b-instruct-bf16/1", "32b-instruct-bf16", True),
+}
+
+RUN = r'''import glob, json, os, subprocess, sys, time
+import numpy as np, pandas as pd
+SPECS = __SPECS__
+terms = next(p for p in glob.glob("/kaggle/input/**/terms.npz", recursive=True) if "fresheval" in p)
+z = np.load(terms, allow_pickle=False)
+test = pd.read_csv("/kaggle/temp/freshdata/test.csv", dtype={"id": str})
+truth = pd.read_csv("/kaggle/working/fresh_truth.csv", dtype={"id": str})
+ref = pd.read_csv(os.path.join(os.path.dirname(terms), "fresh_truth.csv"), dtype={"id": str})
+assert z["ids"].astype(str).tolist() == test.id.tolist() == truth.id.tolist()
+assert ref[["id", "prompt_id", "model"]].equals(truth[["id", "prompt_id", "model"]]), "the fresh rows differ from the earlier run"
+labels = z["labels"].astype(str).tolist()
+y = truth.model.map({l: i for i, l in enumerate(labels)}).to_numpy()
+cls = sorted(set(y.tolist()))
+ba = lambda pred: float(np.mean([(pred[y == c] == c).mean() for c in cls]))
+os.makedirs("/kaggle/temp/re", exist_ok=True)
+np.save("/kaggle/temp/re/groups.npy", z["groups"])
+comp = next(p for p in ("/kaggle/input/competitions/name-that-llm", "/kaggle/input/name-that-llm") if os.path.isfile(p + "/train.csv"))
+tr = pd.read_csv(comp + "/train.csv", dtype={"id": str})
+tr = tr[tr.prompt_id.isin(sorted(tr.prompt_id.unique())[:3])].reset_index(drop=True)
+# one worker call per reader (one model load): the train rows first, then the fresh rows
+both = pd.concat([tr[["id", "text"]], test[["id", "text"]]], ignore_index=True)
+both.to_csv("/kaggle/temp/re/query.csv", index=False)
+gtr = np.unique(tr.prompt_id, return_inverse=True)[1]
+np.save("/kaggle/temp/re/groups_both.npy", np.concatenate([gtr, z["groups"] + gtr.max() + 1]))
+ytr = tr.model.map({l: i for i, l in enumerate(labels)}).to_numpy()
+v24 = next(p for p in ("/kaggle/input/datasets/stupidxie/ntl-v24-assets", "/kaggle/input/ntl-v24-assets") if os.path.isdir(p))
+n = len(tr)
+
+for name, ckpt, find, quant in SPECS:
+    base = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if find in p)[0])
+    spec = dict(name=name, path=base, ckpt=f"{v24}/{ckpt}/{ckpt}", quant_4bit=quant, labels=labels)
+    print("==", name, base, flush=True)
+    t = time.time()
+    tmp = f"/kaggle/temp/re/{name}.npz"
+    code = subprocess.run([sys.executable, "-u", "bicl_worker.py", "--query", "/kaggle/temp/re/query.csv",
+                           "--groups", "/kaggle/temp/re/groups_both.npy", "--spec", json.dumps(spec), "--out", tmp]).returncode
+    if code:
+        print(f"READER FAILED: {name} exit {code}", flush=True)
+        continue
+    r = np.load(tmp)
+    assert r["ids"].astype(str).tolist() == both.id.tolist()
+    print(f"{name}: in-sample accuracy {float((r['plain'][:n].argmax(1) == ytr).mean()):.3f} on {n} train rows", flush=True)
+    plain, cent, multi = r["plain"][n:], r["cent"][n:], r["multi"][n:]
+    np.savez(f"/kaggle/working/{name}.npz", ids=test.id.values.astype("U"), plain=plain, cent=cent, multi=multi, seconds=r["seconds"])
+    print(f"{name}: fresh rows plain BA {ba(plain.argmax(1)):.4f}, centred head on rows in clusters "
+          f"{float((cent.argmax(1) == y)[multi].mean()):.4f}, {float(r['seconds']):.0f} s in the reader, {time.time() - t:.0f} s in all", flush=True)
+'''
+
+
+def build(tags):
+    name = "ntl-readereval-" + "-".join(tags)
+    code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
+    specs = [(READERS[t][0], READERS[t][1], READERS[t][3], READERS[t][4]) for t in tags]
+    cells = [{"cell_type": "markdown", "metadata": {}, "source":
+              f"# {name}\n\nexp096: Bi-Cluster readers {[s[0] for s in specs]} (stupidxie/ntl-v24-assets) on the fresh rows "
+              f"and prompt groups of {SOURCE}. Private experiment."},
+             code("%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")),
+             code("%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")),
+             code(FRESH.replace("__SEED__", str(SEED))),
+             code(RUN.replace("__SPECS__", repr(specs)))]
+    nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                                       "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
+    out = HERE / name
+    out.mkdir(exist_ok=True)
+    (out / f"{name}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
+    meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python",
+            "kernel_type": "notebook", "is_private": True, "enable_gpu": True, "enable_tpu": False,
+            "enable_internet": False,
+            "dataset_sources": ["stupidxie/ntl-v24-assets", "kirderf/ntl-proxy-gens",
+                                "lightningv08/ntl-olmo2-native24-final-inference-assets"],
+            "competition_sources": ["name-that-llm"], "kernel_sources": [SOURCE],
+            "model_sources": [READERS[t][2] for t in tags], "docker_image": DOCKER, "machine_shape": "NvidiaTeslaT4",
+            "keywords": []}
+    (out / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"built {name}: {len(cells)} cells")
+
+
+if __name__ == "__main__":
+    build(sys.argv[1:] or ["mistral"])

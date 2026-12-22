@@ -28,7 +28,11 @@ PHI4 = "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1"
 READERS = {
     "bicl_phi4": ("cluster_phi4_soup3_v22_v18r12_final", 0.1184, 0.9482, "phi4"),
     "bicl_q14": ("cluster_q14_soup_v20_v18r_final", 0.1540, 1.0122, "q14"),
+    # Mistral-Small-24B in NF4 with a run-time LoRA; its base is read from our private NF4 copy (build_nf4.py, the
+    # output of the kernel ntl-mistral-nf4): 51 s to load instead of 2,030 s from the Kaggle model
+    "bicl_mistral": ("cluster_mistral24b_soup_v20_v18r_final", 0.2987, 0.9844, "mistral"),
 }
+NF4_KERNEL = "omerfarukmerey/ntl-mistral-nf4"
 # The Gemini-Flash specialist of the same team (stupidxie/ntl-v20-models): published lam 0.25, temperature 1.2598,
 # rows with family mass >= 0.06.
 GEMFLASH = dict(ckpt="cluster_gemflash_phi4_soup3_v22_v18r_final", temp=1.2598, min_fam_mass=0.06,
@@ -228,8 +232,12 @@ _bases = {
                              "/kaggle/input/microsoft-phi-4/transformers/nyxkrage-uploaded/1") if os.path.isdir(p)),
     "q14": str(MOUNTS["qwen-3/14b-base"]),
 }
+if any(b == "mistral" for (_c, _w, _t, b) in __READERS__.values()):
+    import glob
+    _bases["mistral"] = os.path.dirname(sorted(glob.glob("/kaggle/input/**/mistral-nf4/config.json", recursive=True))[0])
 BICL_SPECS = [
-    {"name": n, "type": "bicl", "path": _bases[b], "ckpt": f"{_v24}/{c}/{c}", "w": w, "temp": t}
+    dict({"name": n, "type": "bicl", "path": _bases[b], "ckpt": f"{_v24}/{c}/{c}", "w": w, "temp": t},
+         **({"quant_4bit": True} if b == "mistral" else {}))
     for n, (c, w, t, b) in __READERS__.items()
 ]
 _gem = __GEMFLASH__
@@ -310,6 +318,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     out = dict(nb, cells=cells)
     m = meta(name, json.loads(META.read_text(encoding="utf-8")), True)
     m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v24-assets"] + (["stupidxie/ntl-v20-models"] if gemflash > 0 else [])
+    if any(READERS[n][3] == "mistral" for n in readers):
+        m["kernel_sources"] = m["kernel_sources"] + [NF4_KERNEL]
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
     d = HERE / name

@@ -143,12 +143,16 @@ def load_model_4bit(path, log=print):
     cfg = AutoConfig.from_pretrained(path)
     tc = cfg.text_config if hasattr(cfg, "text_config") else cfg
     nl = tc.num_hidden_layers
-    q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.float16,
-                           bnb_4bit_use_double_quant=False)
     two = torch.cuda.device_count() >= 2
     dmap = {"embed_tokens": 0, "rotary_emb": 0, "embed_dropout": 0, "norm": 1 if two else 0}
     dmap.update({f"layers.{i}": (0 if (i < nl // 2 or not two) else 1) for i in range(nl)})
-    model = AutoModel.from_pretrained(path, quantization_config=q, device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
+    if getattr(cfg, "quantization_config", None):
+        # a copy saved in NF4 already (kaggle/bicluster/build_nf4.py): 14 GB to read instead of 47 GB to read and quantise
+        model = AutoModel.from_pretrained(path, device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
+    else:
+        q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.float16,
+                               bnb_4bit_use_double_quant=False)
+        model = AutoModel.from_pretrained(path, quantization_config=q, device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
     model.eval()
     log("  bicl base (NF4)", type(model).__name__, "layers", nl, "gpu GiB",
         [round(torch.cuda.memory_allocated(i) / 2**30, 2) for i in range(torch.cuda.device_count())])

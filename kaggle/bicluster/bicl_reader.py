@@ -1,0 +1,345 @@
+"""Bi-Cluster readers: inference for the public checkpoints of stupidxie/ntl-v24-assets and ntl-v20-models (CC0).
+
+The checkpoints (team "Yang Kuang Ou", public LB 0.771, pipeline spec in stupidxie/ntl-e11b-audit-oofs) ship weights and a
+meta.json but no inference code. This module rebuilds the forward from meta.json and the public L24 reader design:
+
+  * the passages of one inferred prompt are read together, in one sequence
+        header  [Response 1] passage 1 [/Response]<eos>  [Response 2] passage 2 [/Response]<eos> ...
+    with the token ids stored in meta.json (header_ids, open_ids_list, close_ids);
+  * attention is bidirectional inside a cluster (no causal mask), positions run from 0 inside each cluster;
+  * per passage and per read layer: the state at its <eos> and the mean state over its own tokens, one LayerNorm each,
+    concatenated as [eos blocks..., mean blocks...] and scaled by block_scale;
+  * two linear heads: `plain` on that vector, `centered` on the vector minus its cluster mean (clusters of 2+).
+
+Several clusters are packed into one forward (block-diagonal attention mask), which equals reading them one by one.
+The causal mask is replaced by overriding torch's scaled_dot_product_attention while a pack is read.
+
+The base model is split over two GPUs (first half of the layers on one, second half on the other). Two threads read
+packs at once, each GPU holding one pack at a time, so both GPUs stay busy; the mask and the pooled states are kept per
+thread.
+"""
+import gc
+import json
+import os
+import threading
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from safetensors.torch import load_file
+
+_ORIG_SDPA = F.scaled_dot_product_attention
+_TLS = threading.local()        # per thread: mask (the pack's attention mask), spans, cap (pooled states), held (gate)
+
+
+def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kw):
+    mask = getattr(_TLS, "mask", None)
+    if mask is not None:
+        return _ORIG_SDPA(query, key, value, attn_mask=mask.to(query.device), dropout_p=0.0, is_causal=False, **kw)
+    return _ORIG_SDPA(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kw)
+
+
+def install():
+    F.scaled_dot_product_attention = _sdpa
+    torch.nn.functional.scaled_dot_product_attention = _sdpa
+
+
+def uninstall():
+    F.scaled_dot_product_attention = _ORIG_SDPA
+    torch.nn.functional.scaled_dot_product_attention = _ORIG_SDPA
+
+
+def lsm(z):
+    z = z - z.max(1, keepdims=True)
+    return z - np.log(np.exp(z).sum(1, keepdims=True))
+
+
+def make_clusters(groups, n_tok, max_k=4, max_tokens=1900, overhead=12):
+    """Split every prompt group into clusters of at most max_k passages and max_tokens tokens, in row order."""
+    out = []
+    order = np.argsort(groups, kind="stable")
+    g_sorted = np.asarray(groups)[order]
+    start = 0
+    for end in list(np.flatnonzero(np.diff(g_sorted)) + 1) + [len(order)]:
+        idx = order[start:end].tolist()
+        start = end
+        n_parts = max(1, -(-len(idx) // max_k))
+        parts = [idx[i::n_parts] for i in range(n_parts)] if n_parts > 1 else [idx]
+        for part in parts:
+            cur, cur_tok = [], 0
+            for i in sorted(part):
+                t = n_tok[i] + overhead
+                if cur and cur_tok + t > max_tokens:
+                    out.append(cur)
+                    cur, cur_tok = [], 0
+                cur.append(i)
+                cur_tok += t
+            if cur:
+                out.append(cur)
+    return out
+
+
+def build_cluster(cfg, tok_ids):
+    """Token ids of one cluster and, per passage, (first passage token, end, eos index)."""
+    ids = list(cfg["header_ids"])
+    spans = []
+    for j, p in enumerate(tok_ids):
+        ids += cfg["open_ids_list"][j]
+        s = len(ids)
+        ids += p
+        e = len(ids)
+        ids += cfg["close_ids"]
+        spans.append((s, e, len(ids) - 1))
+    return ids, spans
+
+
+def make_packs(lengths, max_tokens):
+    """Greedy packs of cluster indices, longest first, each at most max_tokens tokens."""
+    order = np.argsort(-np.asarray(lengths), kind="stable")
+    packs, cur, cur_tok = [], [], 0
+    for c in order:
+        if cur and cur_tok + lengths[c] > max_tokens:
+            packs.append(cur)
+            cur, cur_tok = [], 0
+        cur.append(int(c))
+        cur_tok += lengths[c]
+    if cur:
+        packs.append(cur)
+    return packs
+
+
+def _layers_of(model):
+    return model.layers if hasattr(model, "layers") else model.model.layers
+
+
+def load_model(path, log=print):
+    """fp16 over two GPUs, half of the layers on each, the embedding table on the CPU."""
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module, remove_hook_from_module
+    from transformers import AutoConfig, AutoModel
+
+    nl = AutoConfig.from_pretrained(path).num_hidden_layers
+    n_gpu = torch.cuda.device_count()
+    if n_gpu >= 2:
+        # The embedding table loads on GPU 0 and then moves to the CPU: a "cpu" entry in the device map would leave it
+        # as meta tensors under accelerate's offload hooks. If GPU 0 cannot hold the table next to half of the layers
+        # while loading, it loads with one layer fewer and that layer moves over afterwards.
+        def _load(n0):
+            dmap = {"embed_tokens": 0, "rotary_emb": 0, "embed_dropout": 0, "norm": 1}
+            dmap.update({f"layers.{i}": (0 if i < n0 else 1) for i in range(nl)})
+            return AutoModel.from_pretrained(path, dtype=torch.float16, device_map=dmap, low_cpu_mem_usage=True)
+
+        try:
+            model, moved = _load(nl // 2), None
+        except RuntimeError as e:
+            log("  bicl base: half split did not fit while loading, retrying with one layer fewer on GPU 0:", repr(e)[:120])
+            gc.collect()
+            torch.cuda.empty_cache()
+            model, moved = _load(nl // 2 - 1), nl // 2 - 1
+        remove_hook_from_module(model.embed_tokens)
+        model.embed_tokens.to("cpu")
+        torch.cuda.empty_cache()
+        if moved is not None:
+            layer = _layers_of(model)[moved]
+            remove_hook_from_module(layer, recurse=True)
+            layer.to("cuda:0")
+            add_hook_to_module(layer, AlignDevicesHook(execution_device=torch.device("cuda:0"), place_submodules=True))
+            torch.cuda.empty_cache()
+    else:
+        model = AutoModel.from_pretrained(path, dtype=torch.float16, device_map={"": 0 if n_gpu else "cpu"})
+        if n_gpu:
+            model.embed_tokens.to("cpu")
+    model.eval()
+    log("  bicl base", type(model).__name__, "layers", nl, "gpu GiB",
+        [round(torch.cuda.memory_allocated(i) / 2**30, 2) for i in range(n_gpu)])
+    return model
+
+
+def merge_lora(model, adapter_file, scale):
+    sd = load_file(adapter_file)
+    mods = dict(model.named_modules())
+    n = 0
+    for k in sorted(sd):
+        if ".lora_A." not in k:
+            continue
+        name = k.split(".lora_A.")[0].replace("base_model.model.", "", 1)
+        if name not in mods and ("model." + name) in mods:
+            name = "model." + name
+        W = mods[name].weight
+        A, B = sd[k], sd[k.replace(".lora_A.", ".lora_B.")]
+        try:
+            d = (B.to(W.device, torch.float32) @ A.to(W.device, torch.float32)) * scale
+            W.data.add_(d.to(W.dtype))
+        except RuntimeError:            # out of memory on the layer's GPU: build the delta on the CPU
+            torch.cuda.empty_cache()
+            d = ((B.float() @ A.float()) * scale).to(W.dtype)
+            W.data.add_(d.to(W.device))
+        del d
+        n += 1
+    torch.cuda.empty_cache()
+    return n
+
+
+class Reader:
+    def __init__(self, model, cfg, heads, split=None):
+        self.model, self.cfg = model, cfg
+        self.layers = list(cfg["layers"])
+        layers = _layers_of(model)
+        self.dev = next(layers[0].parameters()).device
+        self.hooks = [layers[li - 1].register_forward_hook(self._hook(li)) for li in self.layers[:-1]]
+        # One pack per GPU at a time: a thread takes gate 0 before the first layer and trades it for gate 1 at the
+        # first layer that lives on the second GPU.
+        devs = [next(l.parameters()).device for l in layers]
+        if split is None:
+            split = next((i for i, d in enumerate(devs) if d != devs[0]), None)
+        self.gates = (threading.Semaphore(1), threading.Semaphore(1)) if split is not None else None
+        if self.gates:
+            self.hooks.append(layers[0].register_forward_pre_hook(self._gate(0)))
+            self.hooks.append(layers[split].register_forward_pre_hook(self._gate(1)))
+        # the last read layer is taken after the model's final norm, as output_hidden_states gives it
+        last = model.norm if self.layers[-1] == len(layers) else layers[self.layers[-1] - 1]
+        self.hooks.append(last.register_forward_hook(self._hook(self.layers[-1])))
+        nl = len(self.layers)
+        self.eos_norm = [(heads[f"eos_norms.{i}.weight"].float(), heads[f"eos_norms.{i}.bias"].float()) for i in range(nl)]
+        self.mean_norm = [(heads[f"mean_norms.{i}.weight"].float(), heads[f"mean_norms.{i}.bias"].float()) for i in range(nl)]
+
+    def close(self):
+        for h in self.hooks:
+            h.remove()
+
+    def _gate(self, k):
+        def f(mod, args):
+            self.gates[k].acquire()
+            if k == 1:
+                self.gates[0].release()
+            _TLS.held = k
+        return f
+
+    def _hook(self, key):
+        def f(mod, inp, out):
+            h = out[0] if isinstance(out, (tuple, list)) else out
+            h = h[0].float()                                   # (L, D): one pack
+            eos = torch.stack([h[e] for (_, _, e) in _TLS.spans])
+            mean = torch.stack([h[s:t].mean(0) for (s, t, _) in _TLS.spans])
+            _TLS.cap[key] = (eos.cpu(), mean.cpu())
+        return f
+
+    @torch.no_grad()
+    def read_pack(self, clusters_tok):
+        """clusters_tok: list of clusters, each a list of passage token-id lists. Returns Z (n_passages, 2 * nl * D)."""
+        ids, pos, spans, bounds = [], [], [], []
+        for tok_ids in clusters_tok:
+            c_ids, c_spans = build_cluster(self.cfg, tok_ids)
+            off = len(ids)
+            bounds.append((off, off + len(c_ids)))
+            spans += [(s + off, e + off, x + off) for (s, e, x) in c_spans]
+            ids += c_ids
+            pos += list(range(len(c_ids)))
+        L = len(ids)
+        mask = torch.zeros(L, L, dtype=torch.bool)
+        for a, b in bounds:
+            mask[a:b, a:b] = True
+        _TLS.spans, _TLS.cap, _TLS.held = spans, {}, None
+        cap = _TLS.cap
+        emb = self.model.embed_tokens(torch.tensor([ids]))
+        _TLS.mask = mask[None, None]
+        try:
+            self.model(inputs_embeds=emb.to(self.dev), position_ids=torch.tensor([pos], device=self.dev))
+        finally:
+            _TLS.mask = None
+            if self.gates and _TLS.held is not None:
+                self.gates[_TLS.held].release()
+                _TLS.held = None
+        scale = float(self.cfg.get("block_scale", 1.0))
+        eos = [F.layer_norm(cap[k][0], cap[k][0].shape[-1:], *self.eos_norm[i]) for i, k in enumerate(self.layers)]
+        mean = [F.layer_norm(cap[k][1], cap[k][1].shape[-1:], *self.mean_norm[i]) for i, k in enumerate(self.layers)]
+        return (torch.cat(eos + mean, -1) * scale).numpy(), L
+
+
+def predict(spec, texts, groups, log=print):
+    """Log-probabilities of one reader for every text: dict(plain (N, 18), cent (N, 18), multi (N,) bool, seconds)."""
+    from transformers import AutoTokenizer
+
+    t0 = time.time()
+    ck = spec["ckpt"]
+    meta = json.load(open(os.path.join(ck, "meta.json")))
+    cfg = meta["cfg"]
+    labels = meta["labels"] if spec.get("own_labels") else spec["labels"]      # a specialist keeps its own classes
+    perm = [meta["labels"].index(l) for l in labels]
+    heads = load_file(os.path.join(ck, "heads.safetensors"))
+    tok = AutoTokenizer.from_pretrained(spec["path"])
+    enc = [tok(t, add_special_tokens=False).input_ids[: cfg["max_pass_len"]] for t in texts]
+    n_tok = [len(e) for e in enc]
+    # A 2,048-token pack needs ~1.5 GiB of activations per T4 (the attention matrix grows with the square of the pack),
+    # more than Phi-4 in fp16 leaves free: packs and clusters stay at 1,280 tokens, and a pack that still runs out of
+    # memory is read in halves.
+    clusters = make_clusters(groups, n_tok, spec.get("max_k", 4), spec.get("max_cluster_tokens", 1280))
+    lengths = [len(cfg["header_ids"]) + sum(n_tok[i] + len(cfg["open_ids_list"][0]) + len(cfg["close_ids"]) for i in cl)
+               for cl in clusters]
+    packs = make_packs(lengths, spec.get("pack_tokens", 1280))
+    install()
+    model = load_model(spec["path"], log)
+    n = merge_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
+    log(f"  bicl {spec['name']}: {n} LoRA pairs merged, {len(clusters)} clusters in {len(packs)} packs, "
+        f"{sum(lengths)} tokens, load {time.time() - t0:.0f} s")
+    reader = Reader(model, cfg, heads)
+    Z = np.zeros((len(texts), heads["plain.weight"].shape[1]), np.float32)
+    t1, stat = time.time(), dict(tok=0, halved=0, packs=0)
+    workers = int(spec.get("workers", 2)) if reader.gates else 1
+
+    def read(pack):
+        try:
+            return [(pack,) + reader.read_pack([[enc[i] for i in clusters[c]] for c in pack])]
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower() or len(pack) == 1:
+                raise
+            gc.collect()
+            torch.cuda.empty_cache()
+            return read(pack[: len(pack) // 2]) + read(pack[len(pack) // 2:])
+
+    def work(pack):
+        parts = read(pack)
+        for sub, z, L in parts:
+            Z[[i for c in sub for i in clusters[c]]] = z       # rows of different packs never overlap
+            stat["tok"] += L
+        stat["halved"] += len(parts) > 1
+        stat["packs"] += 1
+        if stat["packs"] % 100 == 1:
+            log(f"  bicl {spec['name']}: pack {stat['packs']}/{len(packs)}, {stat['tok'] / max(time.time() - t1, 1e-6):.0f} tok/s, "
+                f"packs halved {stat['halved']}, threads {workers}")
+
+    try:
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(workers) as pool:
+                for fut in [pool.submit(work, pack) for pack in packs]:
+                    fut.result()
+        else:
+            for pack in packs:
+                work(pack)
+    finally:
+        reader.close()
+        uninstall()
+        del reader, model
+        gc.collect()
+        torch.cuda.empty_cache()
+    assert np.isfinite(Z).all(), "non-finite reader features"
+    Wp, bp = heads["plain.weight"].float().numpy()[perm], heads["plain.bias"].float().numpy()[perm]
+    Wc, bc = heads["centered.weight"].float().numpy()[perm], heads["centered.bias"].float().numpy()[perm]
+    T = float(spec.get("temp", 1.0))
+    plain = lsm((Z @ Wp.T + bp) / T)
+    Zc = np.zeros_like(Z)
+    multi = np.zeros(len(texts), bool)
+    for cl in clusters:
+        if len(cl) >= 2:
+            d = Z[cl] - Z[cl].mean(0, keepdims=True)
+            if cfg.get("bessel_center"):
+                d *= (len(cl) / (len(cl) - 1)) ** 0.5
+            Zc[cl] = d
+            multi[cl] = True
+    cent = lsm((Zc @ Wc.T + bc) / T)
+    log(f"  bicl {spec['name']}: {len(texts)} texts, {int(multi.sum())} in clusters of 2+, {stat['tok']} tokens at "
+        f"{stat['tok'] / max(time.time() - t1, 1e-6):.0f} tok/s, {time.time() - t0:.0f} s")
+    return dict(plain=plain, cent=cent, multi=multi, seconds=time.time() - t0, Z=Z if spec.get("keep_z") else None,
+                clusters=clusters)

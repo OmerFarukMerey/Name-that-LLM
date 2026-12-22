@@ -1,0 +1,241 @@
+"""Submission forks: the public 0.757 line (kaggle/nlm/build_fg757.py) + Bi-Cluster readers in its base blend.
+
+The readers (kaggle/bicluster/bicl_reader.py; public checkpoints of stupidxie/ntl-v24-assets, CC0) run inside infer.py
+after the upstream members, on the pipeline's own prompt groups. Their calibrated log-probabilities are averaged with
+the published weights and temperatures of the checkpoints' own pipeline spec (stupidxie/ntl-e11b-audit-oofs) and mixed
+into the base blend in log space before the native-q8 step:
+
+    log P' = (1 - share) log P_blend + share * sum_i w_i log softmax(plain_i / T_i + twin * centred_i / T_i)
+
+so every later stage (GLM / Kimi likelihood, class-tag reader, ATLAS, reviews, Flash gate) reads the mixed blend.
+Fail-safe: a reader that cannot load, runs out of memory or would start after the time guard is skipped and logged;
+with no reader the notebook is the upstream. The commit run (3 public rows) loads every reader and checks it on train
+rows it saw, so mounts, weights and the forward are exercised on the scoring image before a submission.
+
+    PYTHONPATH=src:kaggle/nlm python kaggle/bicluster/build_bicl757.py
+"""
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nlm"))
+from build_fg757 import META, fork, one, swap  # noqa: E402
+from build_ntl40 import meta, write  # noqa: E402,F401
+
+HERE = Path(__file__).resolve().parent
+PHI4 = "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1"
+# name -> (checkpoint folder, published weight, published temperature, base model)
+READERS = {
+    "bicl_phi4": ("cluster_phi4_soup3_v22_v18r12_final", 0.1184, 0.9482, "phi4"),
+    "bicl_q14": ("cluster_q14_soup_v20_v18r_final", 0.1540, 1.0122, "q14"),
+}
+
+ARGS = '''p.add_argument("--bicl_share", type=float, default=0.0)
+p.add_argument("--bicl_twin", type=float, default=0.15)
+p.add_argument("--bicl_latest_start_h", type=float, default=5.6)
+'''
+
+RUNNER = '''
+
+BICL = {}
+
+
+def run_bicl(spec):
+    # Each reader runs in its own process (bicl_worker.py): its GPU memory is fully returned when it exits.
+    import subprocess
+
+    _t0 = float(os.environ.get("NTL_NB_T0", T0))
+    if (time.time() - _t0) / 3600 > a.bicl_latest_start_h:
+        log(f"BICL SKIPPED {spec['name']}: {(time.time() - _t0) / 3600:.2f} h since the notebook started")
+        return
+    log("bicl", spec["name"])
+    work = "/kaggle/temp/bicl"
+    os.makedirs(work, exist_ok=True)
+    qpath, gpath, out = f"{work}/query.csv", f"{work}/groups.npy", f"{work}/{spec['name']}.npz"
+    pd.DataFrame({"id": test.id.astype(str).values, "text": test.text.fillna("").values}).to_csv(qpath, index=False)
+    np.save(gpath, np.asarray(Gte))
+    cmd = [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bicl_worker.py"),
+           "--query", qpath, "--groups", gpath, "--out", out]
+    if spec.get("family"):
+        # A family specialist reads only the rows whose blend so far gives its family some mass.
+        _z = sum(LP.values()) / max(1, sum(abs(v).max() > 0 for v in LP.values()))
+        _p = np.exp(_z - _z.max(1, keepdims=True))
+        _p /= _p.sum(1, keepdims=True)
+        _rows = np.flatnonzero(_p[:, [L2I[l] for l in spec["family"]]].sum(1) >= spec.get("min_fam_mass", 0.06))
+        log(f"  specialist {spec['name']}: {len(_rows)} / {len(test)} rows with family mass >= {spec.get('min_fam_mass', 0.06)}")
+        if not len(_rows):
+            return
+        np.save(f"{work}/{spec['name']}_rows.npy", _rows)
+        cmd += ["--rows", f"{work}/{spec['name']}_rows.npy", "--spec", json.dumps(dict(spec, own_labels=True))]
+    else:
+        cmd += ["--spec", json.dumps(dict(spec, labels=LABELS))]
+    if os.path.exists(out):
+        os.remove(out)
+    gc.collect()
+    torch.cuda.empty_cache()
+    code = subprocess.run(
+        cmd, env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
+    ).returncode
+    if code != 0 or not os.path.exists(out):
+        raise RuntimeError(f"bicl worker exit {code}")
+    z = np.load(out, allow_pickle=False)
+    rows = z["rows"]
+    assert z["plain"].shape[0] == len(rows) and np.isfinite(z["plain"]).all() and np.isfinite(z["cent"]).all()
+    assert z["ids"].astype(str).tolist() == test.id.astype(str).values[rows].tolist(), "bicl row order differs"
+    if not spec.get("family"):
+        assert len(rows) == len(test) and z["plain"].shape == (len(test), 18)
+
+    def full(v):
+        o = np.zeros((len(test),) + v.shape[1:], v.dtype)
+        o[rows] = v
+        return o
+
+    BICL[spec["name"]] = dict(plain=full(z["plain"].astype(np.float64)), cent=full(z["cent"].astype(np.float64)),
+                              multi=full(z["multi"]), rows=full(np.ones(len(rows), bool)))
+    log(f"  bicl {spec['name']}: {len(rows)} rows read in {float(z['seconds']):.0f} s")
+
+
+RUNNERS["bicl"] = run_bicl
+'''
+
+MIX = '''
+
+def bicl_mix(P):
+    """Mix the Bi-Cluster readers into the base blend in log space; the base blend alone when none of them ran."""
+    used = [s for s in specs if s["name"] in BICL and not s.get("family")]
+    if not used or a.bicl_share <= 0:
+        return P
+    wsum = sum(float(s.get("w", 1.0)) for s in used)
+    lpc = 0.0
+    for s in used:
+        r = BICL[s["name"]]
+        z = r["plain"] + a.bicl_twin * np.where(r["multi"][:, None], r["cent"], 0.0)
+        z = z - z.max(1, keepdims=True)
+        lpc = lpc + float(s.get("w", 1.0)) / wsum * (z - np.log(np.exp(z).sum(1, keepdims=True)))
+    assert np.isfinite(lpc).all() and lpc.shape == P.shape
+    mixed = rowsoftmax((1.0 - a.bicl_share) * np.log(np.maximum(P, 1e-15)) + a.bicl_share * lpc)
+    log(
+        f"bicl mix: readers {[s['name'] for s in used]} share {a.bicl_share} twin {a.bicl_twin}:",
+        int((mixed.argmax(1) != P.argmax(1)).sum()),
+        f"/ {len(P)} blend decisions change",
+    )
+    return mixed
+
+
+def rowsoftmax(z):
+    z = z - z.max(1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(1, keepdims=True)
+
+
+P = bicl_mix(blend(LP))
+write(P, "base blend")
+'''
+
+SMOKE = r'''# Commit-run check of the Bi-Cluster readers on the scoring image: mounts, weights, forward, heads.
+if FAST_COMMIT:
+    import os, time
+    import numpy as np, pandas as pd
+    _tr = pd.read_csv(Path(DATA) / "train.csv", dtype={"id": str})
+    _tr = _tr[_tr.prompt_id.isin(sorted(_tr.prompt_id.unique())[:3])].reset_index(drop=True)
+    _lab = sorted(_tr.model.unique())
+    _y = _tr.model.map({l: i for i, l in enumerate(_lab)}).to_numpy()
+    for _spec in BICL_SPECS:
+        _t = time.time()
+        # through the worker, as in the scored run
+        import json, subprocess, sys
+        os.makedirs("/kaggle/temp/bicl-smoke", exist_ok=True)
+        _tr[["id", "text"]].to_csv("/kaggle/temp/bicl-smoke/query.csv", index=False)
+        np.save("/kaggle/temp/bicl-smoke/groups.npy", np.unique(_tr.prompt_id, return_inverse=True)[1])
+        _out = f"/kaggle/temp/bicl-smoke/{_spec['name']}.npz"
+        subprocess.run([sys.executable, "-u", "bicl_worker.py", "--query", "/kaggle/temp/bicl-smoke/query.csv",
+                        "--groups", "/kaggle/temp/bicl-smoke/groups.npy", "--spec", json.dumps(dict(_spec, labels=_lab)),
+                        "--out", _out], check=True)
+        _r = np.load(_out)
+        _acc = float((_r["plain"].argmax(1) == _y).mean())
+        assert np.isfinite(_r["plain"]).all() and np.isfinite(_r["cent"]).all() and _r["multi"].all()
+        assert _r["ids"].astype(str).tolist() == _tr.id.astype(str).tolist()
+        assert _acc >= 0.6, (_spec["name"], _acc)       # rows the "final" checkpoints saw: 0.8+ when the forward is right
+        print(f"bicl smoke ok: {_spec['name']} accuracy {_acc:.3f} on {len(_tr)} train rows, {time.time() - _t:.0f} s", flush=True)
+'''
+
+SPECS = '''# Bi-Cluster readers: checkpoints of stupidxie/ntl-v24-assets, weights and temperatures from the team's published spec.
+import os
+_v24 = next(p for p in ("/kaggle/input/datasets/stupidxie/ntl-v24-assets", "/kaggle/input/ntl-v24-assets") if os.path.isdir(p))
+_bases = {
+    "phi4": next(p for p in ("/kaggle/input/models/jagatkiran/microsoft-phi-4/transformers/nyxkrage-uploaded/1",
+                             "/kaggle/input/microsoft-phi-4/transformers/nyxkrage-uploaded/1") if os.path.isdir(p)),
+    "q14": str(MOUNTS["qwen-3/14b-base"]),
+}
+BICL_SPECS = [
+    {"name": n, "type": "bicl", "path": _bases[b], "ckpt": f"{_v24}/{c}/{c}", "w": w, "temp": t}
+    for n, (c, w, t, b) in __READERS__.items()
+]
+for _s in BICL_SPECS:
+    assert os.path.isfile(_s["ckpt"] + "/heads.safetensors") and os.path.isfile(_s["ckpt"] + "/adapter/adapter_model.safetensors"), _s
+    assert os.path.isfile(_s["path"] + "/config.json"), _s
+print("Bi-Cluster readers:", [(s["name"], s["w"], s["temp"]) for s in BICL_SPECS])
+'''
+
+
+def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), **knobs):
+    nb = fork(name, **knobs)
+    cells = [dict(c) for c in nb["cells"]]
+    code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
+    inf = one(cells, "%%writefile infer.py")
+    swap(cells, inf, 'p.add_argument("--mix_from", type=int, default=10)\n',
+         'p.add_argument("--mix_from", type=int, default=10)\n' + ARGS)
+    swap(cells, inf, 'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n',
+         'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n' + RUNNER)
+    old = cells[inf]["source"]
+    a, b = old.index('P = blend(LP)\nwrite(P, "base blend")\n'), old.index("def native_stage(P):")
+    assert old[a:b].count("def rowsoftmax(z):") == 1
+    cells[inf] = dict(cells[inf], source=old[:a] + MIX.lstrip("\n") + "\n\n" + old[b:])
+    run = one(cells, "if not FAST_COMMIT:\n    LAYERS = [2, 4, 6, 8, 12, 16, 20, 24]")
+    swap(cells, run, '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ]\n',
+         '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n'
+         + (f"    MODELS = [m for m in MODELS if m[\"name\"] not in {sorted(drop)!r}]\n" if drop else ""))
+    if "ll8v5" in drop:
+        # the 16 GB Llama copy to /tmp only serves ll8v5 (186 s on a fast session, ~1,500 s on a slow one)
+        setup = one(cells, "if not FAST_COMMIT:\n    import glob\n    import json\n    import os")
+        swap(cells, setup, '    if not FAST_COMMIT:\n        shutil.copytree(BL, "/tmp/llama-3.1/8b", dirs_exist_ok=True)\n'
+             '        BL = "/tmp/llama-3.1/8b"\n', "")
+    swap(cells, run, '        "--save_final_logits",\n        FINAL_LOGITS,\n    ]\n',
+         '        "--save_final_logits",\n        FINAL_LOGITS,\n'
+         f'        "--bicl_share",\n        "{share}",\n        "--bicl_twin",\n        "{twin}",\n    ]\n')
+    swap(cells, run, '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1"))\n',
+         '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1", NTL_NB_T0=str(NB_T0)))\n')
+    specs = SPECS.replace("__READERS__", repr({n: READERS[n] for n in readers}))
+    reader = "%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")
+    worker = "%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")
+    mounts = one(cells, "# File lists and sizes were checked against this set of 41 Kaggle inputs on CPU.")
+    assert mounts < inf < run
+    for at, new in sorted([(run + 1, [code(SMOKE)]), (inf, [code(reader), code(worker)]), (mounts + 1, [code(specs)])],
+                          reverse=True):
+        cells[at:at] = new
+    head = cells[0]
+    assert head["cell_type"] == "markdown"
+    cells[0] = dict(head, source=head["source"].replace(
+        " Every other cell unchanged. Private.",
+        f"; plus Bi-Cluster readers {list(readers)} (stupidxie/ntl-v24-assets) mixed into the base blend at share {share}"
+        + (f", without the members {sorted(drop)}" if drop else "") + ". Private."))
+    assert "Bi-Cluster readers" in cells[0]["source"]
+    out = dict(nb, cells=cells)
+    m = meta(name, json.loads(META.read_text(encoding="utf-8")), True)
+    m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v24-assets"]
+    if any(READERS[n][3] == "phi4" for n in readers):
+        m["model_sources"] = m["model_sources"] + [PHI4]
+    d = HERE / name
+    d.mkdir(exist_ok=True)
+    (d / f"{name}.ipynb").write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")
+    (d / "kernel-metadata.json").write_text(json.dumps({k: v for k, v in m.items() if v is not None}, indent=2) + "\n",
+                                            encoding="utf-8")
+    import hashlib
+    sha = hashlib.sha256("".join(c["source"] for c in cells if c["cell_type"] == "code").encode()).hexdigest()[:8]
+    print(f"built {name}: {len(cells)} cells, code sha {sha}")
+    return out
+
+
+if __name__ == "__main__":
+    for _name, _kw in json.loads(sys.argv[1]).items():
+        build(_name, **_kw)

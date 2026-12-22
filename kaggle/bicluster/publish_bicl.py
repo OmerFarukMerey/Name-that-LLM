@@ -36,8 +36,9 @@ def header(title, score, share, lean, top, lb):
     kept = ("the Qwen3.8-27B reader, DeBERTa and the n-gram core" if lean else
             "everything except two small members (the Llama-3.1-8B and Qwen2.5-14B read-outs)")
     rows = "\n".join(f"| {a} | {b} |" for a, b in lb)
-    time_note = ("The five multi-depth LoRA read-outs of the public base (about 2.7 of its 4.5 hours) are removed, the two "
-                 "readers add about half an hour, so the run is roughly two hours shorter than the public line's 7.5-8.8 hours."
+    time_note = ("The five multi-depth LoRA read-outs of the public base (about 2.7 of its 4.5 hours) are removed and the two "
+                 "readers add about half an hour: the scored run took 6 h 37 min, against 7.5-8.8 hours for the public line "
+                 "(whose slowest run here ended 11 minutes inside the limit)."
                  if lean else
                  "The two removed members and their 16 GB model copy cost about as much time as the two readers add, so the "
                  "run is as long as the public line's (7.5-8.8 hours).")
@@ -49,7 +50,7 @@ def header(title, score, share, lean, top, lb):
 in their pipeline and a full description of it, but no inference code, and no public notebook used them. This notebook
 rebuilds the inference for two of those readers from their `meta.json` files, checks it, and mixes them into the base
 blend of the public 0.758 line. On passages that neither side was trained on, **each of these readers alone is more
-accurate than the whole public base ensemble**, and the mix is about 3.5 points better. Everything after the base blend
+accurate than the whole public base ensemble**, and the mix is 3.5 to 5 points better. Everything after the base blend
 (the GLM and Kimi likelihood stages, the class-tag reader, ATLAS, the reviews, the Flash gate) is the public line,
 unchanged.
 

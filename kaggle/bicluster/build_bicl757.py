@@ -29,6 +29,10 @@ READERS = {
     "bicl_phi4": ("cluster_phi4_soup3_v22_v18r12_final", 0.1184, 0.9482, "phi4"),
     "bicl_q14": ("cluster_q14_soup_v20_v18r_final", 0.1540, 1.0122, "q14"),
 }
+# The Gemini-Flash specialist of the same team (stupidxie/ntl-v20-models): published lam 0.25, temperature 1.2598,
+# rows with family mass >= 0.06.
+GEMFLASH = dict(ckpt="cluster_gemflash_phi4_soup3_v22_v18r_final", temp=1.2598, min_fam_mass=0.06,
+                family=["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"])
 
 ARGS = '''p.add_argument("--bicl_share", type=float, default=0.0)
 p.add_argument("--bicl_twin", type=float, default=0.15)
@@ -122,13 +126,39 @@ def bicl_mix(P):
     return mixed
 
 
+def bicl_family(P):
+    """Family specialists: the family's total mass stays, its split moves towards the specialist (weight lam)."""
+    for s in specs:
+        if s["name"] not in BICL or not s.get("family") or float(s.get("lam", 0)) <= 0:
+            continue
+        r, lam = BICL[s["name"]], float(s["lam"])
+        idx = [L2I[l] for l in s["family"]]
+        z = r["plain"] + a.bicl_twin * np.where(r["multi"][:, None], r["cent"], 0.0)
+        z = z - z.max(1, keepdims=True)
+        z = z - np.log(np.exp(z).sum(1, keepdims=True))
+        logP = np.log(np.maximum(P, 1e-15))
+        fam = logP[:, idx]
+        mass = np.log(np.exp(fam).sum(1, keepdims=True))
+        new = (1.0 - lam) * (fam - mass) + lam * z
+        new = new - new.max(1, keepdims=True)
+        new = mass + new - np.log(np.exp(new).sum(1, keepdims=True))
+        out = logP.copy()
+        rows = np.flatnonzero(r["rows"])
+        out[np.ix_(rows, idx)] = new[rows]
+        assert np.isfinite(out).all()
+        Q = rowsoftmax(out)
+        log(f"bicl family {s['name']} lam {lam}: {len(rows)} rows read,", int((Q.argmax(1) != P.argmax(1)).sum()), "blend decisions change")
+        P = Q
+    return P
+
+
 def rowsoftmax(z):
     z = z - z.max(1, keepdims=True)
     e = np.exp(z)
     return e / e.sum(1, keepdims=True)
 
 
-P = bicl_mix(blend(LP))
+P = bicl_family(bicl_mix(blend(LP)))
 write(P, "base blend")
 '''
 
@@ -141,6 +171,8 @@ if FAST_COMMIT:
     _lab = sorted(_tr.model.unique())
     _y = _tr.model.map({l: i for i, l in enumerate(_lab)}).to_numpy()
     for _spec in BICL_SPECS:
+        if _spec.get("family"):
+            continue        # a specialist is exercised by the scored run only; its files were checked above
         _t = time.time()
         # through the worker, as in the scored run
         import json, subprocess, sys
@@ -171,14 +203,18 @@ BICL_SPECS = [
     {"name": n, "type": "bicl", "path": _bases[b], "ckpt": f"{_v24}/{c}/{c}", "w": w, "temp": t}
     for n, (c, w, t, b) in __READERS__.items()
 ]
+_gem = __GEMFLASH__
+if _gem:
+    _v20 = next(p for p in ("/kaggle/input/datasets/stupidxie/ntl-v20-models", "/kaggle/input/ntl-v20-models") if os.path.isdir(p))
+    BICL_SPECS.append(dict(_gem, name="bicl_gemflash", type="bicl", path=_bases["phi4"], ckpt=f"{_v20}/{_gem['ckpt']}"))
 for _s in BICL_SPECS:
     assert os.path.isfile(_s["ckpt"] + "/heads.safetensors") and os.path.isfile(_s["ckpt"] + "/adapter/adapter_model.safetensors"), _s
     assert os.path.isfile(_s["path"] + "/config.json"), _s
-print("Bi-Cluster readers:", [(s["name"], s["w"], s["temp"]) for s in BICL_SPECS])
+print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam")) for s in BICL_SPECS])
 '''
 
 
-def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), **knobs):
+def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, **knobs):
     nb = fork(name, **knobs)
     cells = [dict(c) for c in nb["cells"]]
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
@@ -205,7 +241,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), **
          f'        "--bicl_share",\n        "{share}",\n        "--bicl_twin",\n        "{twin}",\n    ]\n')
     swap(cells, run, '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1"))\n',
          '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1", NTL_NB_T0=str(NB_T0)))\n')
-    specs = SPECS.replace("__READERS__", repr({n: READERS[n] for n in readers}))
+    specs = SPECS.replace("__READERS__", repr({n: READERS[n] for n in readers})) \
+        .replace("__GEMFLASH__", repr(dict(GEMFLASH, lam=gemflash)) if gemflash > 0 else "None")
     reader = "%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")
     worker = "%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")
     mounts = one(cells, "# File lists and sizes were checked against this set of 41 Kaggle inputs on CPU.")
@@ -218,12 +255,13 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), **
     cells[0] = dict(head, source=head["source"].replace(
         " Every other cell unchanged. Private.",
         f"; plus Bi-Cluster readers {list(readers)} (stupidxie/ntl-v24-assets) mixed into the base blend at share {share}"
+        + (f", the Gemini-Flash specialist at lam {gemflash}" if gemflash > 0 else "")
         + (f", without the members {sorted(drop)}" if drop else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
     out = dict(nb, cells=cells)
     m = meta(name, json.loads(META.read_text(encoding="utf-8")), True)
-    m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v24-assets"]
-    if any(READERS[n][3] == "phi4" for n in readers):
+    m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v24-assets"] + (["stupidxie/ntl-v20-models"] if gemflash > 0 else [])
+    if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
     d = HERE / name
     d.mkdir(exist_ok=True)

@@ -37,6 +37,7 @@ GEMFLASH = dict(ckpt="cluster_gemflash_phi4_soup3_v22_v18r_final", temp=1.2598, 
 ARGS = '''p.add_argument("--bicl_share", type=float, default=0.0)
 p.add_argument("--bicl_twin", type=float, default=0.15)
 p.add_argument("--bicl_latest_start_h", type=float, default=5.6)
+p.add_argument("--bicl_distinct", type=float, default=0.0)
 '''
 
 RUNNER = '''
@@ -152,13 +153,41 @@ def bicl_family(P):
     return P
 
 
+def bicl_distinct(P):
+    """One author per prompt: inside every prompt group of 2+ passages, move the blend towards the exact marginals
+    of "all authors distinct" (prompt_dp.distinct_marginals), with weight --bicl_distinct. Any problem keeps P."""
+    g = float(a.bicl_distinct)
+    if g <= 0:
+        return P
+    try:
+        from prompt_dp import distinct_marginals
+
+        logP = np.log(np.maximum(P, 1e-15))
+        out = logP.copy()
+        groups = np.asarray(Gte)
+        n_groups = 0
+        for gid in np.unique(groups):
+            ii = np.flatnonzero(groups == gid)
+            if 2 <= len(ii) <= 18:
+                q = distinct_marginals(logP[ii])
+                out[ii] = (1.0 - g) * logP[ii] + g * np.log(np.maximum(q, 1e-15))
+                n_groups += 1
+        assert np.isfinite(out).all()
+        Q = rowsoftmax(out)
+        log(f"bicl distinct authors at {g}: {n_groups} groups,", int((Q.argmax(1) != P.argmax(1)).sum()), "blend decisions change")
+        return Q
+    except Exception as _e:  # noqa: BLE001
+        log("BICL DISTINCT SKIPPED:", repr(_e))
+        return P
+
+
 def rowsoftmax(z):
     z = z - z.max(1, keepdims=True)
     e = np.exp(z)
     return e / e.sum(1, keepdims=True)
 
 
-P = bicl_family(bicl_mix(blend(LP)))
+P = bicl_distinct(bicl_family(bicl_mix(blend(LP))))
 write(P, "base blend")
 '''
 
@@ -215,7 +244,7 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
-          args=None, **knobs):
+          args=None, distinct=0.0, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -241,7 +270,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
              '        BL = "/tmp/llama-3.1/8b"\n', "")
     swap(cells, run, '        "--save_final_logits",\n        FINAL_LOGITS,\n    ]\n',
          '        "--save_final_logits",\n        FINAL_LOGITS,\n'
-         f'        "--bicl_share",\n        "{share}",\n        "--bicl_twin",\n        "{twin}",\n    ]\n')
+         f'        "--bicl_share",\n        "{share}",\n        "--bicl_twin",\n        "{twin}",\n'
+         + (f'        "--bicl_distinct",\n        "{distinct}",\n' if distinct > 0 else "") + "    ]\n")
     swap(cells, run, '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1"))\n',
          '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1", NTL_NB_T0=str(NB_T0)))\n')
     # config: constants of the first code cell, e.g. {"USE_ATLAS": "False", "CLM_W": "0.30"};
@@ -273,6 +303,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         " Every other cell unchanged. Private.",
         f"; plus Bi-Cluster readers {list(readers)} (stupidxie/ntl-v24-assets) mixed into the base blend at share {share}"
         + (f", the Gemini-Flash specialist at lam {gemflash}" if gemflash > 0 else "")
+        + (f", distinct authors per prompt group at {distinct}" if distinct > 0 else "")
         + (f", without the members {sorted(drop)}" if drop else "")
         + (f"; {config}" if config else "") + (f"; {args}" if args else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]

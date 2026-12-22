@@ -39,6 +39,9 @@ SPECIALISTS = {
                     "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1", "nyxkrage-uploaded", CLAUDE),
     "claude5q14": ("bicl_claude5_q14", "cluster_claude5_q14_v23_soup_final",
                    "qwen-lm/qwen-3/Transformers/14b-base/1", "14b-base", CLAUDE),
+    "gemflash": ("bicl_gemflash", "cluster_gemflash_phi4_soup3_v22_v18r_final",
+                 "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1", "nyxkrage-uploaded",
+                 ["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"]),
 }
 
 RUN = r'''import glob, json, os, subprocess, sys, time

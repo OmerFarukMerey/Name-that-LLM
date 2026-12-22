@@ -1,0 +1,74 @@
+#!/bin/zsh
+# usage: commit_verify_submit.sh "YYYY-MM-DD HH:MM:SS" kernel [kernel ...]      (UTC time; messages in MSG below)
+# 1. commit every listed kaggle/bicluster/<kernel> that has no finished run yet, one after another (a push is retried
+#    while two GPU sessions are busy); 2. verify each commit (verify_commit.py: pulled code == build, 3 rows, no
+#    traceback); 3. wait (wall clock) for the given time; 4. submit the verified ones in the listed order; 5. wait for
+#    their scores. Nothing here makes anything public: the builds are private and stay private.
+cd /Users/ofm/Desktop/Kaggle/Name-that-LLM/kaggle/tools
+PY=/opt/anaconda3/bin/python
+K=($PY kgl.py)
+V=/private/tmp/claude-501/s/266829341968/scratchpad/verify
+BASE="0.764 line (lean base: 27B reader + DeBERTa + n-gram core, Bi-Cluster readers Phi-4 and Qwen3-14B, Flash gate, Kimi probe 0.08)"
+typeset -A MSG
+MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
+     ntl-bicl-lean-s100 "$BASE with the readers at share 1.0 (the base blend is the readers alone before native q8)"
+     ntl-bicl-lean-s70-c30 "$BASE, share 0.7, GPT class-tag reader weight 0.30 (was 0.60)"
+     ntl-bicl-lean-s70-d100 "$BASE, share 0.7, + one author per prompt group (exact distinct-author marginals on the blend, weight 1.0)"
+     ntl-bicl-lean-s70-n20 "$BASE, share 0.7, native q8 share 0.20 (was 0.40)")
+target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
+for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
+st() { for i in 1 2 3 4 5; do s=$($K kernels status omerfarukmerey/$1 2>&1 | grep -v Warning | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }
+
+# 1. commits, one at a time
+for k in "$@"; do
+  grep -q '"is_private": true' ../bicluster/$k/kernel-metadata.json || { echo "$k is not private: stopping"; exit 1; }
+  s=$(st $k)
+  if ! echo "$s" | grep -qE "COMPLETE|RUNNING|QUEUED"; then
+    for i in $(seq 1 60); do
+      r=$($K kernels push -p ../bicluster/$k 2>&1 | grep -v Warning | tail -1)
+      echo "$(date -u +%H:%M:%S) push $k: $r"
+      echo "$r" | grep -q "successfully pushed" && break
+      sleep 60
+    done
+  fi
+  while true; do s=$(st $k); echo "$s" | grep -qE "COMPLETE|ERROR|CANCEL" && break; sleep 45; done
+  echo "$(date -u +%H:%M:%S) commit $k: $(echo $s | sed 's/.*status //')"
+done
+
+# 2. verification
+ok=()
+for k in "$@"; do
+  mkdir -p $V/$k
+  if $PY kglrun.py $PY verify_commit.py omerfarukmerey/$k ../bicluster/$k $V/$k 2>&1 | grep -v Warning | grep -q "ALL OK"; then
+    ok+=($k); echo "verified $k"
+  else
+    echo "NOT VERIFIED $k (not submitted)"
+  fi
+done
+[ ${#ok} = 0 ] && { echo "nothing verified"; exit 1; }
+
+# 3. the slot reset (wall clock: one long sleep stalls while the Mac sleeps)
+echo "$(date -u +%H:%M:%S) waiting $((target - $(date -u +%s))) s for the submit time"
+while [ $(date -u +%s) -lt $target ]; do sleep 20; done
+
+# 4. submissions
+n=0
+for k in $ok; do
+  for i in 1 2 3; do
+    r=$($K competitions submit name-that-llm -k omerfarukmerey/$k -v 1 -f submission.parquet -m "$k: ${MSG[$k]}" 2>&1 | grep -v Warning | tail -2)
+    echo "$(date -u +%H:%M:%S) submit $k v1: $(echo $r | tr '\n' ' ')"
+    echo "$r" | grep -qi "remaining\|success" && { n=$((n+1)); break; }
+    sleep 60
+  done
+done
+[ $n = 0 ] && { echo "nothing submitted"; exit 1; }
+$K competitions submissions name-that-llm --csv 2>/dev/null | grep -v Warning | sed -n "2,$((n+1))p" | cut -c1-110
+
+# 5. scores
+prev=""
+while true; do
+  out=$($K competitions submissions name-that-llm --csv 2>/dev/null | grep -v Warning | sed -n "2,$((n+1))p" | awk -F, '{print $1, $(NF-2), $(NF-1)}')
+  if [ -n "$out" ] && [ "$out" != "$prev" ]; then echo "$(date -u '+%Y-%m-%d %H:%M:%S')"; echo "$out"; prev="$out"; fi
+  [ -n "$out" ] && ! echo "$out" | grep -q PENDING && { echo "ALL SCORED $(date -u +%H:%M)"; break; }
+  sleep 240
+done

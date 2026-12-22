@@ -1,0 +1,225 @@
+"""Publication page for a scored build_bicl757.py fork: the public 0.758 line with Bi-Cluster readers in its base blend.
+
+Our header (the idea, how the readers' inference was rebuilt, the fresh-row evidence, the leaderboard A/B), short notes
+before the new cells, the upstream's own section texts and credits, and the scored code cells byte for byte. Published
+only if the fork's public LB score is above the Code tab's top at that time (user, 2026-12-21).
+
+    PYTHONPATH=src:kaggle/nlm python kaggle/bicluster/publish_bicl.py <variant> <score> <scored.ipynb> '<json>'
+
+<json>: {"title": "...", "share": 0.5, "lean": true, "top": "0.758", "lb": [["what", "score"], ...]}
+Writes kaggle/bicluster/publish/<variant>/ (notebook + kernel-metadata.json, public) for kaggle/tools/quick_save.py.
+"""
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+U = dict(
+    fg="https://www.kaggle.com/code/maratsaratov/0-756-line-qwen3-8-27b-flash-morphology-gate",
+    lv="https://www.kaggle.com/code/lightningv08/0-756-qwen3-8-27b-kimi-cross-family-atlas",
+    gate="https://www.kaggle.com/code/evereschen/ntl-flash-morphology-gate",
+    kozy="https://www.kaggle.com/code/kozykappa/lb-0-757-ntl-probe-calibration-family-atlas",
+    banany="https://www.kaggle.com/code/banany338/name-that-llm-0-754-explained-readers-glm-kimi",
+    wellkilo="https://www.kaggle.com/code/wellkilo/lb-0-757-name-that-llm-kimi-0-08-atlas",
+    csv="https://www.kaggle.com/code/csvyyds/ntl-757-fg-probe008-cross032",
+    v24="https://www.kaggle.com/datasets/stupidxie/ntl-v24-assets",
+    audit="https://www.kaggle.com/datasets/stupidxie/ntl-e11b-audit-oofs",
+    kirderf="https://www.kaggle.com/datasets/kirderf/ntl-proxy-gens",
+    colton="https://www.kaggle.com/datasets/coltondowning/ntl-passages-non-claude-classes",
+    phi4="https://www.kaggle.com/models/jagatkiran/microsoft-phi-4",
+    q14="https://www.kaggle.com/models/qwen-lm/qwen-3",
+)
+text = lambda c: c["source"] if isinstance(c["source"], str) else "".join(c["source"])
+
+
+def header(title, score, share, lean, top, lb):
+    kept = ("the Qwen3.8-27B reader, DeBERTa and the n-gram core" if lean else
+            "everything except two small members (the Llama-3.1-8B and Qwen2.5-14B read-outs)")
+    rows = "\n".join(f"| {a} | {b} |" for a, b in lb)
+    time_note = ("The five multi-depth LoRA read-outs of the public base (about 2.7 of its 4.5 hours) are removed, the two "
+                 "readers add about half an hour, so the run is roughly two hours shorter than the public line's 7.5-8.8 hours."
+                 if lean else
+                 "The two removed members and their 16 GB model copy cost about as much time as the two readers add, so the "
+                 "run is as long as the public line's (7.5-8.8 hours).")
+    return f"""# {title}
+
+**Public LB {score}** (public notebooks topped out at {top} when this scored) · T4 ×2 · internet off · every input is public
+
+**In short.** A team at 0.771 on the leaderboard (stupidxie's, "Yang Kuang Ou") published the *weights* of the readers
+in their pipeline and a full description of it, but no inference code, and no public notebook used them. This notebook
+rebuilds the inference for two of those readers from their `meta.json` files, checks it, and mixes them into the base
+blend of the public 0.758 line. On passages that neither side was trained on, **each of these readers alone is more
+accurate than the whole public base ensemble**, and the mix is about 3.5 points better. Everything after the base blend
+(the GLM and Kimi likelihood stages, the class-tag reader, ATLAS, the reviews, the Flash gate) is the public line,
+unchanged.
+
+## 1. The readers
+
+* **Where they come from.** [stupidxie/ntl-v24-assets]({U['v24']}) (CC0) holds five "Bi-Cluster" reader checkpoints;
+  [stupidxie/ntl-e11b-audit-oofs]({U['audit']}) holds the team's pipeline spec with every weight and temperature. This
+  notebook uses the two smallest readers: [Phi-4]({U['phi4']}) and [Qwen3-14B-Base]({U['q14']}), each with a LoRA
+  (rank 32 on every linear layer) and two linear heads.
+* **What a reader does.** It reads all answers to one prompt *together*. The pipeline already groups the test passages
+  by prompt; each group (up to four passages) becomes one sequence
+
+  `Instruction: Compare the responses to the same prompt and identify the language model that generated each response.`
+  `[Response 1] passage 1 [/Response]<eos> [Response 2] passage 2 [/Response]<eos> ...`
+
+  and the model reads it **without the causal mask**, so every token sees every passage of its prompt. For each
+  passage, the state at its `<eos>` and the mean state over its own tokens are taken at eight depths, each through its
+  own LayerNorm, concatenated and scaled by 0.25. A `plain` head classifies that vector; a `centered` head classifies
+  the vector minus the mean of its cluster (what this answer does differently from the other answers to the same
+  prompt).
+* **How the inference was rebuilt.** The token ids of the header and the response markers, the depths, the pooling and
+  the scale are in `meta.json`; the rest follows the public multi-depth LoRA readers of this competition, which these
+  readers extend. The open choices were settled by measuring the published heads on training passages the checkpoints
+  had seen (the right forward must classify them well):
+
+  | Forward (Phi-4 reader, 305 train passages in clusters of 2-4) | Accuracy |
+  |---|---:|
+  | **no causal mask, whole cluster visible, positions running through the cluster** | **0.833** |
+  | no causal mask, but passages do not see each other | 0.761 |
+  | one passage per sequence | 0.780 |
+  | causal mask | 0.656 |
+  | positions restarting at every passage | 0.151 |
+
+  Block order `[eos blocks, mean blocks]` 0.83 against 0.77 interleaved; last depth taken after the model's final norm;
+  centring with the factor sqrt(k / (k - 1)) for a cluster of k (centred-head loss 0.55 against 0.67 without it).
+* **A real hold-out.** [kirderf/ntl-proxy-gens]({U['kirderf']}) has exact generations of 12 of the 18 classes made on
+  12-12..21 December, after these checkpoints and every member of the public pipeline were trained: 623 prompts nobody
+  has seen. On 1,460 of those passages, 1-4 answers per prompt as in the hidden test, grouped by the pipeline itself
+  (balanced accuracy over the 12 classes, decision over all 18):
+
+  | Read alone | Balanced accuracy |
+  |---|---:|
+  | Qwen3.8-27B e162 reader (the strongest public member) | 0.716 |
+  | multi-depth LoRA read-outs: Qwen3-14B ×6 / Qwen3-8B ×6 / Llama-3.1-8B ×6 / Qwen3-14B ×2 / Qwen2.5-14B | 0.650 / 0.630 / 0.619 / 0.644 / 0.580 |
+  | n-gram SVC / DeBERTa | 0.608 / 0.539 |
+  | the public base ensemble, all of the above (after native q8 and Sinkhorn) | 0.728 |
+  | **Bi-Cluster reader, Phi-4** (one forward pass) | **0.745** |
+  | **Bi-Cluster reader, Qwen3-14B** (one forward pass) | **0.737** |
+  | both readers | 0.758 |
+
+## 2. How they enter the pipeline
+
+The readers run after the base members, on the pipeline's own prompt groups. Their log-probabilities are averaged with
+the team's published weights (0.118 / 0.154) and temperatures (0.948 / 1.012), the centred head at 0.15, and mixed into
+the base blend in log space before the native-q8 step:
+
+`log P' = (1 - s) · log P_blend + s · log P_readers`, with **s = {share}**.
+
+Every later stage reads `P'`. The base blend keeps {kept}. {time_note}
+
+| On the 1,460 fresh passages (final decision of the base stage) | Balanced accuracy |
+|---|---:|
+| public base | 0.728 |
+| readers mixed in at s = 0.3 / 0.5 / 0.7 | 0.755 / 0.763 / 0.766 |
+| the same without the Llama-3.1-8B and Qwen2.5-14B members | 0.757 / 0.766 / 0.767 |
+| lean base (27B reader + DeBERTa + n-gram core) with the readers at 0.3 / 0.5 / 0.7 | 0.768 / 0.779 / 0.777 |
+
+At s = 0.5 the gain over the public base is +0.035 (bootstrap over prompts: +0.021 to +0.049); 138 decisions change,
+82 become right and 28 wrong. It holds at every group size, including passages that are alone in their prompt
+(0.713 → 0.760). A second fresh set, [coltondowning's]({U['colton']}) 1,076 passages of the 12 non-Claude classes
+(GLM, Kimi and Gemini 3.7 Flash included; a much harder set for every model), agrees: public base 0.459, readers mixed
+in 0.494, lean base with the readers 0.515, no class worse, and every GLM passage still enters the GLM likelihood queue.
+Two classes are in neither set (claude-fable-5, qwen3.8-max), and the later stages could not be run on them: the
+leaderboard is the test for those.
+
+## 3. Leaderboard
+
+| Notebook | Public LB |
+|---|---:|
+{rows}
+
+Each row is one submission; this line scores the same for the same code, so one step of 0.001 is about one public
+passage.
+
+## 4. Engineering notes
+
+* **No causal mask without touching the model code**: while a reader runs, `torch.nn.functional.scaled_dot_product_attention`
+  is wrapped so that the attention mask is the reader's own (one block per prompt cluster). A self-test confirms that
+  a change in passage 2 moves passage 1's states only with the override on.
+* **Packing**: several clusters go through the model in one forward, with a block-diagonal mask and positions
+  restarting per cluster; it equals reading them one by one (to 2e-7 on a small model).
+* **Two T4s, both busy**: a 14B model in fp16 needs both GPUs (half of the layers on each, the embedding table on the
+  CPU). One forward at a time leaves each GPU idle half of the time, so two threads read packs at once and each GPU
+  holds one pack at a time: 880-900 tokens per second instead of 425, about 16 minutes per reader for 4,000 passages.
+* **One process per reader** (`bicl_worker.py`): with the reader loaded inside the pipeline's process, a block of
+  13.5 GiB per GPU stayed reserved and the 27B stage could no longer start. A subprocess returns everything.
+* **Fail-safe**: a reader that cannot load, runs out of memory or would start too late is skipped and logged; without
+  readers the notebook is the public line. The commit run (three visible rows) loads both readers and checks them on
+  training passages (0.849 and 0.887), so mounts, weights and the forward are tested on the scoring image.
+
+## 5. What did not help
+
+* The team's Mistral-Small-24B reader (4-bit, run-time LoRA) reads the fresh passages as well as the two used here
+  (0.744), but adds nothing once they are in, and its base takes half an hour to load.
+* The team's Gemini-Flash specialist changed one or two passages at any weight.
+* On the public line itself: the Flash gate and a lower Kimi probe weight add once (0.757 → 0.758); probe weights 0.05,
+  0.07 and 0.08, either cross-family review and the prompt-peer review all score 0.758.
+
+## Credits
+
+* **stupidxie and team "Yang Kuang Ou"** (stupidxie, yangkuangou, derrickkwan, isahht): the Bi-Cluster readers, their
+  [weights]({U['v24']}) and the [pipeline spec]({U['audit']}) that made this possible. All the reader quality is theirs;
+  this notebook only rebuilds the forward.
+* **Vladislav Lavrentev (lightningv08)**: the [0.756 pipeline]({U['lv']}) that everything else here is.
+  **Marat Saratov**: the [0.756 line + Flash Morphology Gate]({U['fg']}) notebook this one starts from.
+  **evereschen**: the [Flash Morphology Gate]({U['gate']}). **Kydyrbek Kozykorpesh (kozykappa)**,
+  **banany338** and **sssskilo (wellkilo)**: the [lower]({U['kozy']}) [Kimi probe]({U['banany']}) [weight]({U['wellkilo']}).
+  **csvyyds**: the first public [0.758]({U['csv']}) with the same two levers.
+* **kirderf** and **coltondowning**: the fresh generations ([1]({U['kirderf']}), [2]({U['colton']})) used as hold-outs.
+* Everyone credited in lightningv08's credits section at the end of this notebook; each input keeps its own licence.
+  **Built with Llama.** Llama 3.1 is licensed under the [Llama 3.1 Community License](https://www.llama.com/llama3_1/license/)
+  (Copyright © Meta Platforms, Inc.) and its [Acceptable Use Policy](https://www.llama.com/llama3_1/use-policy/).
+
+## Running it
+
+Attach the inputs below, choose **GPU T4 ×2** and Internet **off**, then *Save Version → Save & Run All* and submit that
+version. The three visible test rows only run a format preview, the input checks and the readers' self-check; Kaggle's
+rerun on the hidden rows runs everything.
+"""
+
+
+READER_MD = """## The Bi-Cluster readers
+
+`bicl_reader.py` is the reader (sequence layout, attention override, pooling, heads, packing, two-thread reading);
+`bicl_worker.py` runs one reader in its own process. The checkpoints, weights and temperatures are set in the cell
+after the input checks above.
+"""
+INFER_MD = """## The base ensemble, with the readers mixed in
+
+`infer.py` is lightningv08's, with three additions: the `bicl` member type (starts `bicl_worker.py`, reads its result),
+`bicl_mix` (the log-space mix into the base blend) and the arguments `--bicl_share` / `--bicl_twin`.
+"""
+
+
+def build(variant, score, scored, opts):
+    nb = json.loads(Path(scored).read_text(encoding="utf-8"))
+    cells = [dict(c, source=text(c)) for c in nb["cells"]]
+    for c in cells:
+        if c["cell_type"] == "code":
+            c["outputs"], c["execution_count"] = [], None
+    codes = [c["source"] for c in cells if c["cell_type"] == "code"]
+    assert cells[0]["cell_type"] == "markdown" and cells[0]["source"].startswith(f"# {variant}"), cells[0]["source"][:60]
+    title = opts["title"]
+    assert 5 <= len(title) <= 50, (title, len(title))
+    md = lambda s: {"cell_type": "markdown", "metadata": {}, "source": s}
+    one = lambda start: next(i for i, c in enumerate(cells) if c["cell_type"] == "code" and c["source"].startswith(start))
+    r, inf = one("%%writefile bicl_reader.py"), one("%%writefile infer.py")
+    assert r < inf
+    out = [md(header(title, score, opts["share"], opts["lean"], opts["top"], opts["lb"]))] + cells[1:r] + [md(READER_MD)] \
+        + cells[r:inf] + [md(INFER_MD)] + cells[inf:]
+    assert [c["source"] for c in out if c["cell_type"] == "code"] == codes, "code cells must stay byte for byte"
+    meta = json.loads((HERE / variant / "kernel-metadata.json").read_text(encoding="utf-8"))
+    meta.update(title=title, is_private=False)
+    dest = HERE / "publish" / variant
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / f"{variant}.ipynb").write_text(json.dumps(dict(nb, cells=out), indent=1, ensure_ascii=False), encoding="utf-8")
+    (dest / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"publish/{variant}: title {title!r} ({len(title)} chars), {len(out)} cells, header {len(out[0]['source'])} chars, "
+          f"{len(meta['dataset_sources'])} datasets, {len(meta['model_sources'])} models")
+
+
+if __name__ == "__main__":
+    build(sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))

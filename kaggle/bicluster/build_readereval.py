@@ -26,6 +26,20 @@ READERS = {
     "olmo": ("bicl_olmo", "cluster_olmo32b_v22clean_448_final",
              "esthermaria/olmo-3-1-32b-instruct/Transformers/32b-instruct-bf16/1", "32b-instruct-bf16", True),
 }
+# the two readers of the submissions again, with the passages of each cluster in reverse order (a second reading)
+READERS.update({
+    "phi4r": ("bicl_phi4_rev", "cluster_phi4_soup3_v22_v18r12_final", "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1",
+              "nyxkrage-uploaded", False),
+    "q14r": ("bicl_q14_rev", "cluster_q14_soup_v20_v18r_final", "qwen-lm/qwen-3/Transformers/14b-base/1", "14b-base", False),
+})
+CLAUDE = ["claude-fable-5", "claude-opus-4-6", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5"]
+# family specialists of stupidxie/ntl-v20-models: tag -> (name, checkpoint folder, Kaggle model, folder to find it by, family)
+SPECIALISTS = {
+    "claude5phi4": ("bicl_claude5_phi4", "cluster_claude5_phi4_v23_soup_final",
+                    "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1", "nyxkrage-uploaded", CLAUDE),
+    "claude5q14": ("bicl_claude5_q14", "cluster_claude5_q14_v23_soup_final",
+                   "qwen-lm/qwen-3/Transformers/14b-base/1", "14b-base", CLAUDE),
+}
 
 RUN = r'''import glob, json, os, subprocess, sys, time
 import numpy as np, pandas as pd
@@ -57,7 +71,7 @@ n = len(tr)
 
 for name, ckpt, find, quant in SPECS:
     base = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if find in p)[0])
-    spec = dict(name=name, path=base, ckpt=f"{v24}/{ckpt}/{ckpt}", quant_4bit=quant, labels=labels)
+    spec = dict(name=name, path=base, ckpt=f"{v24}/{ckpt}/{ckpt}", quant_4bit=quant, labels=labels, reverse=name.endswith("_rev"))
     print("==", name, base, flush=True)
     t = time.time()
     tmp = f"/kaggle/temp/re/{name}.npz"
@@ -73,20 +87,50 @@ for name, ckpt, find, quant in SPECS:
     np.savez(f"/kaggle/working/{name}.npz", ids=test.id.values.astype("U"), plain=plain, cent=cent, multi=multi, seconds=r["seconds"])
     print(f"{name}: fresh rows plain BA {ba(plain.argmax(1)):.4f}, centred head on rows in clusters "
           f"{float((cent.argmax(1) == y)[multi].mean()):.4f}, {float(r['seconds']):.0f} s in the reader, {time.time() - t:.0f} s in all", flush=True)
+
+# family specialists: the fresh rows whose saved base blend gives the family >= 0.06, clustered among themselves
+lp = sum(z[k].astype(np.float64) for k in z.files if k.startswith("lp__"))
+lp = lp / max(1, sum(np.abs(z[k]).max() > 0 for k in z.files if k.startswith("lp__")))
+P = np.exp(lp - lp.max(1, keepdims=True)); P /= P.sum(1, keepdims=True)
+v20 = next((p for p in ("/kaggle/input/datasets/stupidxie/ntl-v20-models", "/kaggle/input/ntl-v20-models") if os.path.isdir(p)), None)
+for name, ckpt, find, family in SPECIALISTS:
+    base = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if find in p)[0])
+    fam = [labels.index(l) for l in family]
+    rows = np.flatnonzero(P[:, fam].sum(1) >= 0.06)
+    np.save(f"/kaggle/temp/re/{name}_rows.npy", rows)
+    print("==", name, base, f"{len(rows)} / {len(test)} rows with family mass >= 0.06", flush=True)
+    t = time.time()
+    out = f"/kaggle/working/{name}.npz"
+    spec = dict(name=name, path=base, ckpt=f"{v20}/{ckpt}", own_labels=True)
+    code = subprocess.run([sys.executable, "-u", "bicl_worker.py", "--query", "/kaggle/temp/freshdata/test.csv",
+                           "--groups", "/kaggle/temp/re/groups.npy", "--rows", f"/kaggle/temp/re/{name}_rows.npy",
+                           "--spec", json.dumps(spec), "--out", out]).returncode
+    if code:
+        print(f"SPECIALIST FAILED: {name} exit {code}", flush=True)
+        continue
+    r = np.load(out)
+    infam = np.isin(y[rows], fam)
+    pred = np.asarray(fam)[r["plain"].argmax(1)]
+    print(f"{name}: accuracy inside the family on the {int(infam.sum())} family rows it read {float((pred == y[rows])[infam].mean()):.4f}; "
+          f"the blend's own split there {float((np.asarray(fam)[P[rows][:, fam].argmax(1)] == y[rows])[infam].mean()):.4f}; {time.time() - t:.0f} s", flush=True)
 '''
 
 
 def build(tags):
     name = "ntl-readereval-" + "-".join(tags)
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
+    spec_tags = [t for t in tags if t in SPECIALISTS]
+    tags = [t for t in tags if t in READERS]
     specs = [(READERS[t][0], READERS[t][1], READERS[t][3], READERS[t][4]) for t in tags]
+    fam_specs = [(SPECIALISTS[t][0], SPECIALISTS[t][1], SPECIALISTS[t][3], SPECIALISTS[t][4]) for t in spec_tags]
     cells = [{"cell_type": "markdown", "metadata": {}, "source":
               f"# {name}\n\nexp096: Bi-Cluster readers {[s[0] for s in specs]} (stupidxie/ntl-v24-assets) on the fresh rows "
               f"and prompt groups of {SOURCE}. Private experiment."},
              code("%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")),
              code("%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")),
              code(FRESH.replace("__SEED__", str(SEED))),
-             code(RUN.replace("__SPECS__", repr(specs)))]
+             code(RUN.replace("__SPECS__", repr(specs)).replace("for name, ckpt, find, family in SPECIALISTS:",
+                                                                 f"for name, ckpt, find, family in {fam_specs!r}:"))]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
     out = HERE / name
@@ -96,9 +140,11 @@ def build(tags):
             "kernel_type": "notebook", "is_private": True, "enable_gpu": True, "enable_tpu": False,
             "enable_internet": False,
             "dataset_sources": ["stupidxie/ntl-v24-assets", "kirderf/ntl-proxy-gens",
-                                "lightningv08/ntl-olmo2-native24-final-inference-assets"],
+                                "lightningv08/ntl-olmo2-native24-final-inference-assets"]
+            + (["stupidxie/ntl-v20-models"] if spec_tags else []),
             "competition_sources": ["name-that-llm"], "kernel_sources": [SOURCE],
-            "model_sources": [READERS[t][2] for t in tags], "docker_image": DOCKER, "machine_shape": "NvidiaTeslaT4",
+            "model_sources": sorted({READERS[t][2] for t in tags} | {SPECIALISTS[t][2] for t in spec_tags}),
+            "docker_image": DOCKER, "machine_shape": "NvidiaTeslaT4",
             "keywords": []}
     (out / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"built {name}: {len(cells)} cells")

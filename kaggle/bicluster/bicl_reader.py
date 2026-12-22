@@ -342,6 +342,8 @@ def predict(spec, texts, groups, log=print):
     # more than Phi-4 in fp16 leaves free: packs and clusters stay at 1,280 tokens, and a pack that still runs out of
     # memory is read in halves.
     clusters = make_clusters(groups, n_tok, spec.get("max_k", 4), spec.get("max_cluster_tokens", 1280))
+    if spec.get("reverse"):         # a second reading with the passages of every cluster in the opposite order
+        clusters = [cl[::-1] for cl in clusters]
     lengths = [len(cfg["header_ids"]) + sum(n_tok[i] + len(cfg["open_ids_list"][0]) + len(cfg["close_ids"]) for i in cl)
                for cl in clusters]
     packs = make_packs(lengths, spec.get("pack_tokens", 2048 if spec.get("quant_4bit") else 1280))

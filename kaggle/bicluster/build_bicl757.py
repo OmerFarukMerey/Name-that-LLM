@@ -214,7 +214,8 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 '''
 
 
-def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, **knobs):
+def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
+          args=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -243,6 +244,20 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
          f'        "--bicl_share",\n        "{share}",\n        "--bicl_twin",\n        "{twin}",\n    ]\n')
     swap(cells, run, '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1"))\n',
          '    status = run(cmd, env=dict(os.environ, NTL_PIPE_WORKERS="1", NTL_NB_T0=str(NB_T0)))\n')
+    # config: constants of the first code cell, e.g. {"USE_ATLAS": "False", "CLM_W": "0.30"};
+    # args: infer.py arguments of the run cell, e.g. {"--native_share": "0.20"}
+    cfg = one(cells, "MIX_FROM = 6")
+    for k, v in (config or {}).items():
+        src = cells[cfg]["source"]
+        line = next(l for l in src.split("\n") if l.startswith(k + " = "))
+        swap(cells, cfg, line + "\n", f"{k} = {v}\n")
+    for k, v in (args or {}).items():
+        src = cells[run]["source"]
+        i = src.index(f'        "{k}",\n')
+        j = src.index("\n", i + len(f'        "{k}",\n'))
+        old = src[i:j + 1]
+        assert src.count(old) == 1 and old.count("\n") == 2, old
+        cells[run] = dict(cells[run], source=src.replace(old, f'        "{k}",\n        "{v}",\n'))
     specs = SPECS.replace("__READERS__", repr({n: READERS[n] for n in readers})) \
         .replace("__GEMFLASH__", repr(dict(GEMFLASH, lam=gemflash)) if gemflash > 0 else "None")
     reader = "%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")
@@ -258,7 +273,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         " Every other cell unchanged. Private.",
         f"; plus Bi-Cluster readers {list(readers)} (stupidxie/ntl-v24-assets) mixed into the base blend at share {share}"
         + (f", the Gemini-Flash specialist at lam {gemflash}" if gemflash > 0 else "")
-        + (f", without the members {sorted(drop)}" if drop else "") + ". Private."))
+        + (f", without the members {sorted(drop)}" if drop else "")
+        + (f"; {config}" if config else "") + (f"; {args}" if args else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
     out = dict(nb, cells=cells)
     m = meta(name, json.loads(META.read_text(encoding="utf-8")), True)

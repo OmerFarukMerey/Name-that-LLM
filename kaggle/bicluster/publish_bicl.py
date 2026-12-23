@@ -28,6 +28,9 @@ U = dict(
     colton="https://www.kaggle.com/datasets/coltondowning/ntl-passages-non-claude-classes",
     phi4="https://www.kaggle.com/models/jagatkiran/microsoft-phi-4",
     q14="https://www.kaggle.com/models/qwen-lm/qwen-3",
+    mistral="https://www.kaggle.com/models/mistral-ai/mistral-small-24b",
+    p764="https://www.kaggle.com/code/omerfarukmerey/0-764-bi-cluster-readers-from-public-weights",
+    nf4="https://www.kaggle.com/code/omerfarukmerey/ntl-mistral-nf4",
 )
 text = lambda c: c["source"] if isinstance(c["source"], str) else "".join(c["source"])
 
@@ -182,6 +185,140 @@ rerun on the hidden rows runs everything.
 """
 
 
+def header3(title, score, top, lb):
+    """The three-reader notebook (the 0.764 + the Mistral-Small-24B reader from an NF4 copy)."""
+    rows = "\n".join(f"| {a} | {b} |" for a, b in lb)
+    return f"""# {title}
+
+**Public LB {score}** (best public notebook when this scored: {top}) · T4 ×2 · internet off · every input is public
+
+**In short.** This is our [0.764 notebook]({U['p764']}) with one more reader. A team at 0.771 (stupidxie's, "Yang Kuang
+Ou") published the *weights* of the "Bi-Cluster" readers of their pipeline and a full description of it, but no
+inference code. The 0.764 notebook rebuilt the inference for two of those readers (Phi-4 and Qwen3-14B) from their
+`meta.json` files and mixed them into the base blend of the public 0.758 line. Here the team's **Mistral-Small-24B**
+reader joins them. It is the reader their own pipeline weights highest, but its base took 34 minutes to load from the
+Kaggle model (47 GB read and quantised to 4 bits on the fly). A 4-bit copy saved once
+([this small notebook]({U['nf4']})) loads in one to seven minutes, which makes a third reader affordable inside the
+9-hour limit: **0.764 → {score}**.
+
+## 1. What changed from the 0.764 notebook
+
+* **A third reader** in the cell that lists the readers: `cluster_mistral24b_soup_v20_v18r_final` from
+  [stupidxie/ntl-v24-assets]({U['v24']}), with the weight and temperature of the team's
+  [published spec]({U['audit']}). The three readers are averaged with weights 0.118 (Phi-4) / 0.154 (Qwen3-14B) /
+  0.299 (Mistral-24B), so Mistral carries about half of the readers' vote.
+* **4-bit loading with the LoRA applied at run time** (`bicl_reader.py`: `load_model_4bit`, `attach_lora`). The two
+  14B readers run in fp16 with their LoRA merged into the weights. A 24B model does not fit two T4s in fp16, so it runs
+  in NF4 (bitsandbytes, from the wheel shipped with the public 27B reader assets), and the LoRA is added by a hook on
+  every adapted linear layer: `out + scale · B(A x)`. On a small model this equals the merged LoRA to 1e-6.
+* **The NF4 copy** of [Mistral-Small-24B-Base-2501]({U['mistral']}) (Apache 2.0), attached as the output of
+  [ntl-mistral-nf4]({U['nf4']}): the same weights the on-the-fly quantisation gives, saved once.
+
+Every other code cell is the 0.764 notebook's: the lean base (Qwen3.8-27B reader, DeBERTa, n-gram core), the readers'
+share of 0.7 in the base blend, native q8, and every later stage of the public line (GLM and Kimi likelihood stages,
+class-tag reader, ATLAS, reviews, Flash gate). The code cells below are byte for byte the version that scored {score}.
+
+## 2. The readers, briefly
+
+A Bi-Cluster reader reads all answers to one prompt *together*. The pipeline already groups the test passages by
+prompt; each group (up to four passages) becomes one sequence
+
+`Instruction: Compare the responses to the same prompt and identify the language model that generated each response.`
+`[Response 1] passage 1 [/Response]<eos> [Response 2] passage 2 [/Response]<eos> ...`
+
+read **without the causal mask**, so every token sees every passage of its prompt. For each passage, the state at its
+`<eos>` and the mean state over its own tokens are taken at eight depths, each through its own LayerNorm, concatenated
+and scaled by 0.25. A `plain` head classifies that vector and a `centered` head classifies the vector minus the mean of
+its cluster. None of this came with code: the layout is in each checkpoint's `meta.json`, and the open choices were
+settled by measuring the published heads on training passages the checkpoints had seen (Phi-4 reader: 0.83 with the
+whole cluster visible and no causal mask, 0.76 when passages do not see each other, 0.66 with the causal mask, 0.15
+with positions restarting at every passage). The [0.764 notebook]({U['p764']}) has the full account.
+
+The readers' log-probabilities are averaged with the published weights and temperatures and mixed into the base blend
+in log space before the native-q8 step, `log P' = 0.3 · log P_blend + 0.7 · log P_readers`, so every later stage reads
+the mixed blend.
+
+## 3. What the readers are worth
+
+[kirderf/ntl-proxy-gens]({U['kirderf']}) has exact generations of 12 of the 18 classes made after these checkpoints and
+every member of the public pipeline were trained. On 1,460 of those passages, 1-4 answers per prompt as in the hidden
+test and grouped by the pipeline itself (balanced accuracy over the 12 classes, decision over all 18):
+
+| Read alone | Balanced accuracy |
+|---|---:|
+| Qwen3.8-27B e162 reader (the strongest member of the public base) | 0.716 |
+| the public base ensemble, all members (after native q8 and Sinkhorn) | 0.728 |
+| Bi-Cluster reader, Phi-4 (fp16) | 0.745 |
+| Bi-Cluster reader, Qwen3-14B (fp16) | 0.737 |
+| **Bi-Cluster reader, Mistral-Small-24B (NF4)** | **0.744** |
+| the two 14B readers together | 0.758 |
+| **all three readers together** | **0.766** |
+
+A caution that cost us a day: mixed into the base blend, the third reader made *no visible difference* on these
+passages (0.772 with it, 0.777 without; one point is about the noise of 1,460 passages), so we first set it aside. On
+the leaderboard it is the largest single step since the readers themselves. A hold-out of this size can show that a
+reader works; it cannot rank changes that are worth half a point.
+
+## 4. Leaderboard
+
+| Notebook | Public LB |
+|---|---:|
+{rows}
+
+Each row is one submission. This line scores the same for the same code, so the steps are real, but one step of 0.001
+is about one public passage.
+
+## 5. Engineering notes
+
+* **Run time.** The Mistral reader adds its load (51 s from a local disk, about 7 minutes from the notebook-output
+  mount in the commit run) and about 20 minutes of reading for 4,000 passages. The two-reader notebook ran 6 h 37 min
+  to 8 h 13 min depending on the session, so this one is closer to the limit on a slow session; on the base that keeps
+  the five multi-depth LoRA read-outs, the readers do not fit (two of three such runs exceeded 9 hours).
+* **No causal mask without touching the model code**: while a reader runs, `torch.nn.functional.scaled_dot_product_attention`
+  is wrapped so that the attention mask is the reader's own (one block per prompt cluster); a self-test confirms it.
+* **Packing and two threads**: several clusters share one forward (block-diagonal mask, positions restarting per
+  cluster), and two threads keep both T4s busy (one pack per GPU at a time): about 880 tokens per second for the fp16
+  readers and 500 for the NF4 one.
+* **One process per reader** (`bicl_worker.py`), so each reader's GPU memory is fully returned before the next stage.
+* **Fail-safe**: a reader that cannot load, runs out of memory or would start too late is skipped and logged. The
+  commit run (three visible rows) loads all three readers and checks them on training passages (0.849 / 0.887 / 0.887).
+
+## 6. What did not help
+
+* **One author per prompt, exactly**: moving each prompt group to the exact marginals of "all authors distinct" scored
+  **0.753** (-0.011), although both fresh sets liked it. Those sets have one answer per model per prompt; the hidden
+  test evidently does not behave that way.
+* **A lower weight for the GPT class-tag reader** (0.30 instead of 0.60): 0.762. On the fresh passages the tag reader
+  looked harmful next to the readers; the board says keep it.
+* **More or less of the readers**: share 0.5 → 0.762, 0.85 → 0.763; 0.7 is the peak for two readers.
+* The team's Gemini-Flash and Claude specialists, and a second reading of every cluster in reverse order: no gain on
+  the fresh passages, not submitted.
+
+## Credits
+
+* **stupidxie and team "Yang Kuang Ou"** (stupidxie, yangkuangou, derrickkwan, isahht): the Bi-Cluster readers, their
+  [weights]({U['v24']}) and the [pipeline spec]({U['audit']}). All the reader quality is theirs; these notebooks only
+  rebuild the forward. **Mistral AI**: [Mistral-Small-24B-Base-2501]({U['mistral']}), Apache 2.0.
+* **Vladislav Lavrentev (lightningv08)**: the [0.756 pipeline]({U['lv']}) that everything after the base blend is.
+  **Marat Saratov**: the [0.756 line + Flash Morphology Gate]({U['fg']}) notebook our fork starts from.
+  **evereschen**: the [Flash Morphology Gate]({U['gate']}). **Kydyrbek Kozykorpesh (kozykappa)**, **banany338** and
+  **sssskilo (wellkilo)**: the [lower]({U['kozy']}) [Kimi probe]({U['banany']}) [weight]({U['wellkilo']}).
+* **kirderf** and **coltondowning**: the fresh generations ([1]({U['kirderf']}), [2]({U['colton']})) used as hold-outs.
+* Since the 0.764 was published, several forks have moved the public line to 0.768 (areebbb, ozertuu, dennis6886,
+  csvyyds, lightningv08). This notebook does not contain their changes: it is the 0.764 plus the third reader, so the
+  two directions have not been combined here.
+* Everyone credited in lightningv08's credits section at the end of this notebook; each input keeps its own licence.
+  **Built with Llama.** Llama 3.1 is licensed under the [Llama 3.1 Community License](https://www.llama.com/llama3_1/license/)
+  (Copyright © Meta Platforms, Inc.) and its [Acceptable Use Policy](https://www.llama.com/llama3_1/use-policy/).
+
+## Running it
+
+Attach the inputs below (the output of [ntl-mistral-nf4]({U['nf4']}) among them), choose **GPU T4 ×2** and Internet
+**off**, then *Save Version → Save & Run All* and submit that version. The three visible test rows only run a format
+preview, the input checks and the readers' self-check; Kaggle's rerun on the hidden rows runs everything.
+"""
+
+
 READER_MD = """## The Bi-Cluster readers
 
 `bicl_reader.py` is the reader (sequence layout, attention override, pooling, heads, packing, two-thread reading);
@@ -209,7 +346,9 @@ def build(variant, score, scored, opts):
     one = lambda start: next(i for i, c in enumerate(cells) if c["cell_type"] == "code" and c["source"].startswith(start))
     r, inf = one("%%writefile bicl_reader.py"), one("%%writefile infer.py")
     assert r < inf
-    out = [md(header(title, score, opts["share"], opts["lean"], opts["top"], opts["lb"]))] + cells[1:r] + [md(READER_MD)] \
+    head = header3(title, score, opts["top"], opts["lb"]) if opts.get("readers") == 3 else \
+        header(title, score, opts["share"], opts["lean"], opts["top"], opts["lb"])
+    out = [md(head)] + cells[1:r] + [md(READER_MD)] \
         + cells[r:inf] + [md(INFER_MD)] + cells[inf:]
     assert [c["source"] for c in out if c["cell_type"] == "code"] == codes, "code cells must stay byte for byte"
     meta = json.loads((HERE / variant / "kernel-metadata.json").read_text(encoding="utf-8"))

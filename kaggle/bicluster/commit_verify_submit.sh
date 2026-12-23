@@ -7,15 +7,29 @@
 cd /Users/ofm/Desktop/Kaggle/Name-that-LLM/kaggle/tools
 PY=/opt/anaconda3/bin/python
 K=($PY kgl.py)
+kt() { $PY -c "
+import subprocess, sys
+try:
+    r = subprocess.run([sys.executable, 'kgl.py'] + sys.argv[1:], capture_output=True, text=True, timeout=150)
+    print((r.stdout + r.stderr).strip())
+except subprocess.TimeoutExpired:
+    print('TIMEOUT')
+" "$@" | grep -v Warning; }
 V=/private/tmp/claude-501/s/266829341968/scratchpad/verify
 BASE="0.764 line (lean base: 27B reader + DeBERTa + n-gram core, Bi-Cluster readers Phi-4 and Qwen3-14B, Flash gate, Kimi probe 0.08)"
+M3="0.769 line (lean base + three Bi-Cluster readers Phi-4, Qwen3-14B, Mistral-24B at share 0.7)"
 typeset -A MSG
 MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-lean-s100 "$BASE with the readers at share 1.0 (the base blend is the readers alone before native q8)"
      ntl-bicl-lean-s70-c30 "$BASE, share 0.7, GPT class-tag reader weight 0.30 (was 0.60)"
      ntl-bicl-lean-s70-d100 "$BASE, share 0.7, + one author per prompt group (exact distinct-author marginals on the blend, weight 1.0)"
      ntl-bicl-lean-s70-n20 "$BASE, share 0.7, native q8 share 0.20 (was 0.40)"
-     ntl-bicl-lean-s70-m3 "$BASE, share 0.7, + a third reader: Mistral-Small-24B in NF4 with a run-time LoRA, read from our private NF4 copy (published weights 0.118 / 0.154 / 0.299)")
+     ntl-bicl-lean-s70-m3 "$BASE, share 0.7, + a third reader: Mistral-Small-24B in NF4 with a run-time LoRA, read from our private NF4 copy (published weights 0.118 / 0.154 / 0.299)"
+     ntl-bicl-m3-n20 "$M3, native q8 share 0.20 (was 0.40; +0.002 alone)"
+     ntl-bicl-m3-n10 "$M3, native q8 share 0.10"
+     ntl-bicl-m3-n00 "$M3, without the native q8 step"
+     ntl-bicl-m3-n20-s80 "$M3, native q8 share 0.20, readers' share 0.8"
+     ntl-bicl-m3-x5 "$M3 + ${X5:-fifth variant}")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
 st() { for i in 1 2 3 4 5; do s=$($K kernels status omerfarukmerey/$1 2>&1 | grep -v Warning | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }
@@ -56,10 +70,13 @@ while [ $(date -u +%s) -lt $target ]; do sleep 20; done
 n=0
 for k in $ok; do
   for i in 1 2 3; do
-    r=$($K competitions submit name-that-llm -k omerfarukmerey/$k -v 1 -f submission.parquet -m "$k: ${MSG[$k]}" 2>&1 | grep -v Warning | tail -2)
+    r=$(kt competitions submit name-that-llm -k omerfarukmerey/$k -v 1 -f submission.parquet -m "$k: ${MSG[$k]}" | tail -2)
     echo "$(date -u +%H:%M:%S) submit $k v1: $(echo $r | tr '\n' ' ')"
     echo "$r" | grep -qi "remaining\|success" && { n=$((n+1)); break; }
-    sleep 60
+    # a timed-out call may still have gone through: look for it before trying again
+    sleep 30
+    kt competitions submissions name-that-llm --csv | sed -n '2,8p' | grep -q "\"\?$k: " && { echo "  (found $k in the submission list)"; n=$((n+1)); break; }
+    sleep 30
   done
 done
 [ $n = 0 ] && { echo "nothing submitted"; exit 1; }

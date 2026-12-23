@@ -252,7 +252,7 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
-          args=None, distinct=0.0, **knobs):
+          args=None, distinct=0.0, weights=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -296,7 +296,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         old = src[i:j + 1]
         assert src.count(old) == 1 and old.count("\n") == 2, old
         cells[run] = dict(cells[run], source=src.replace(old, f'        "{k}",\n        "{v}",\n'))
-    specs = SPECS.replace("__READERS__", repr({n: READERS[n] for n in readers})) \
+    # weights: reader name -> weight in the readers' average instead of the published one
+    chosen = {n: (READERS[n][0], (weights or {}).get(n, READERS[n][1]), READERS[n][2], READERS[n][3]) for n in readers}
+    assert set(weights or {}) <= set(readers)
+    specs = SPECS.replace("__READERS__", repr(chosen)) \
         .replace("__GEMFLASH__", repr(dict(GEMFLASH, lam=gemflash)) if gemflash > 0 else "None")
     reader = "%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")
     worker = "%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")
@@ -312,6 +315,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         f"; plus Bi-Cluster readers {list(readers)} (stupidxie/ntl-v24-assets) mixed into the base blend at share {share}"
         + (f", the Gemini-Flash specialist at lam {gemflash}" if gemflash > 0 else "")
         + (f", distinct authors per prompt group at {distinct}" if distinct > 0 else "")
+        + (f", reader weights {weights}" if weights else "")
         + (f", without the members {sorted(drop)}" if drop else "")
         + (f"; {config}" if config else "") + (f"; {args}" if args else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]

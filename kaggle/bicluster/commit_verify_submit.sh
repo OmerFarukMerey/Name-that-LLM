@@ -29,7 +29,9 @@ MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-m3-n10 "$M3, native q8 share 0.10"
      ntl-bicl-m3-n00 "$M3, without the native q8 step"
      ntl-bicl-m3-n20-s80 "$M3, native q8 share 0.20, readers' share 0.8"
-     ntl-bicl-m3-x5 "$M3 + ${X5:-fifth variant}")
+     ntl-bicl-m3-n20-p55 "$M3, native q8 share 0.20, Phi-4 / Qwen3-14B weights 55 / 45 of their pair (public forks: +0.004 on two readers), Mistral's share unchanged"
+     ntl-bicl-m3-n20-p70 "$M3, native q8 share 0.20, Phi-4 / Qwen3-14B weights 70 / 30 of their pair, Mistral's share unchanged"
+     ntl-bicl-m3-n20-p55-k07 "$M3, native q8 share 0.20, Phi-4 / Qwen3-14B 55 / 45, Kimi probe weight 0.07")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
 st() { for i in 1 2 3 4 5; do s=$($K kernels status omerfarukmerey/$1 2>&1 | grep -v Warning | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }

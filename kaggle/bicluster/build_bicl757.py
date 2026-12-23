@@ -257,7 +257,8 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
-          args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, **knobs):
+          args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None,
+          **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -321,6 +322,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         smoke_cell = smoke_cell.replace(a, f'        if _spec.get("family") or _spec["name"] not in {sorted(smoke_only)!r}:\n')
     reader = "%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")
     worker = "%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")
+    if reader_from:     # the reader module and worker of an earlier build, byte for byte (a scored notebook's)
+        old = json.loads((HERE / reader_from / f"{reader_from}.ipynb").read_text(encoding="utf-8"))["cells"]
+        reader, worker = (next(c["source"] for c in old if c["cell_type"] == "code" and c["source"].startswith(h))
+                          for h in ("%%writefile bicl_reader.py\n", "%%writefile bicl_worker.py\n"))
     mounts = one(cells, "# File lists and sizes were checked against this set of 41 Kaggle inputs on CPU.")
     assert mounts < inf < run
     for at, new in sorted([(run + 1, [code(smoke_cell)] if smoke else []), (inf, [code(reader), code(worker)]),

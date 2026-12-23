@@ -187,8 +187,11 @@ def ensure_bitsandbytes(log=print):
     log("  bicl: bitsandbytes installed from", wheels[-1])
 
 
-def load_model_4bit(path, log=print):
-    """NF4 over two GPUs (half of the layers on each); the LoRA is added at run time, see attach_lora."""
+def load_model_4bit(path, log=print, n0=None):
+    """NF4 over two GPUs (half of the layers on each); the LoRA is added at run time, see attach_lora.
+
+    n0: layers on GPU 0 when not half. GPU 0 also holds the embedding table (2.8 GiB for Gemma-4), which with half of the
+    layers left it 1.5 GiB of headroom at the peak of a 1,900-token pack."""
     import transformers
     from transformers import AutoModel, BitsAndBytesConfig
 
@@ -197,7 +200,7 @@ def load_model_4bit(path, log=print):
     nl = (cj.get("text_config") or cj)["num_hidden_layers"]
     two = torch.cuda.device_count() >= 2
     dmap = {"embed_tokens": 0, "rotary_emb": 0, "embed_dropout": 0, "norm": 1 if two else 0}
-    dmap.update({f"layers.{i}": (0 if (i < nl // 2 or not two) else 1) for i in range(nl)})
+    dmap.update({f"layers.{i}": (0 if (i < (n0 or nl // 2) or not two) else 1) for i in range(nl)})
     kw = dict(device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
     if "quantization_config" not in cj:
         # (a copy saved in NF4 already, kaggle/bicluster/build_nf4.py, is 14 GB to read instead of 47 GB to read and quantise)
@@ -449,7 +452,7 @@ def predict(spec, texts, groups, log=print, model=None):
                 log("  bicl: the copy failed, loading from the mount:", repr(e)[:160])
                 shutil.rmtree(local, ignore_errors=True)
                 local = None
-        model = load_model_4bit(local or spec["path"], log)
+        model = load_model_4bit(local or spec["path"], log, spec.get("gpu0_layers"))
         if local:
             shutil.rmtree(local, ignore_errors=True)
         n = attach_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])

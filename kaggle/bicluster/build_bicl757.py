@@ -37,7 +37,7 @@ READERS = {
 }
 NF4_KERNEL = "omerfarukmerey/ntl-mistral-nf4"
 GEMMA_KERNEL = "omerfarukmerey/ntl-gemma-nf4"
-GEMMA_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True}
+GEMMA_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True, "gpu0_layers": 26}
 # The Gemini-Flash specialist of the same team (stupidxie/ntl-v20-models): published lam 0.25, temperature 1.2598,
 # rows with family mass >= 0.06.
 GEMFLASH = dict(ckpt="cluster_gemflash_phi4_soup3_v22_v18r_final", temp=1.2598, min_fam_mass=0.06,

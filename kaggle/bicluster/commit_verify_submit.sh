@@ -34,7 +34,7 @@ MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-m3-n20-p55-k07 "$M3, native q8 share 0.20, Phi-4 / Qwen3-14B 55 / 45, Kimi probe weight 0.07")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
-st() { for i in 1 2 3 4 5; do s=$($K kernels status omerfarukmerey/$1 2>&1 | grep -v Warning | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }
+st() { for i in 1 2 3 4 5; do s=$(kt kernels status omerfarukmerey/$1 | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }
 
 # 1. commits, one at a time
 for k in "$@"; do
@@ -42,10 +42,12 @@ for k in "$@"; do
   s=$(st $k)
   if ! echo "$s" | grep -qE "COMPLETE|RUNNING|QUEUED"; then
     for i in $(seq 1 60); do
-      r=$($K kernels push -p ../bicluster/$k 2>&1 | grep -v Warning | tail -1)
+      r=$(kt kernels push -p ../bicluster/$k | tail -1)
       echo "$(date -u +%H:%M:%S) push $k: $r"
       echo "$r" | grep -q "successfully pushed" && break
       sleep 60
+      # a push that timed out may have gone through: a second push would make a version 2, and version 1 is submitted
+      st $k | grep -qE "COMPLETE|RUNNING|QUEUED" && { echo "  ($k has a run: not pushing again)"; break; }
     done
   fi
   while true; do s=$(st $k); echo "$s" | grep -qE "COMPLETE|ERROR|CANCEL" && break; sleep 45; done
@@ -82,12 +84,12 @@ for k in $ok; do
   done
 done
 [ $n = 0 ] && { echo "nothing submitted"; exit 1; }
-$K competitions submissions name-that-llm --csv 2>/dev/null | grep -v Warning | sed -n "2,$((n+1))p" | cut -c1-110
+kt competitions submissions name-that-llm --csv | sed -n "2,$((n+1))p" | cut -c1-110
 
 # 5. scores
 prev=""
 while true; do
-  out=$($K competitions submissions name-that-llm --csv 2>/dev/null | grep -v Warning | sed -n "2,$((n+1))p" | awk -F, '{print $1, $(NF-2), $(NF-1)}')
+  out=$(kt competitions submissions name-that-llm --csv | grep -v TIMEOUT | sed -n "2,$((n+1))p" | awk -F, '{print $1, $(NF-2), $(NF-1)}')
   if [ -n "$out" ] && [ "$out" != "$prev" ]; then echo "$(date -u '+%Y-%m-%d %H:%M:%S')"; echo "$out"; prev="$out"; fi
   [ -n "$out" ] && ! echo "$out" | grep -q PENDING && { echo "ALL SCORED $(date -u +%H:%M)"; break; }
   sleep 240

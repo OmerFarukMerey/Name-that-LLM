@@ -21,6 +21,7 @@ thread.
 import gc
 import json
 import os
+import shutil
 import threading
 import time
 
@@ -30,12 +31,16 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 
 _ORIG_SDPA = F.scaled_dot_product_attention
-_TLS = threading.local()        # per thread: mask (the pack's attention mask), spans, cap (pooled states), held (gate)
+_TLS = threading.local()        # per thread: mask (the pack's attention mask), spans, cap (pooled states), held (gate),
+                                # calls (attention calls that used the mask), local / mask_local (windowed layers)
 
 
 def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kw):
     mask = getattr(_TLS, "mask", None)
     if mask is not None:
+        _TLS.calls = getattr(_TLS, "calls", 0) + 1
+        if getattr(_TLS, "local", False) and getattr(_TLS, "mask_local", None) is not None:
+            mask = _TLS.mask_local
         return _ORIG_SDPA(query, key, value, attn_mask=mask.to(query.device), dropout_p=0.0, is_causal=False, **kw)
     return _ORIG_SDPA(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kw)
 
@@ -113,6 +118,53 @@ def _layers_of(model):
     return model.layers if hasattr(model, "layers") else model.model.layers
 
 
+def fast_copy(src, dst, log=print, threads=8, chunk=256 << 20):
+    """Copy the files of one directory with several readers at once: a single reader gets as little as 25 MB/s from a
+    Kaggle input mount, and from_pretrained reads through one."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    os.makedirs(dst, exist_ok=True)
+    jobs, total = [], 0
+    for f in sorted(os.listdir(src)):
+        a, b = os.path.join(src, f), os.path.join(dst, f)
+        if not os.path.isfile(a):
+            continue
+        n = os.path.getsize(a)
+        with open(b, "wb") as fh:
+            fh.truncate(n)
+        jobs += [(a, b, off, min(chunk, n - off)) for off in range(0, n, chunk)]
+        total += n
+    t, done, lock = time.time(), [0, 0], threading.Lock()
+
+    def work(job):
+        a, b, off, n = job
+        fi, fo = os.open(a, os.O_RDONLY), os.open(b, os.O_WRONLY)
+        try:
+            pos = off
+            while pos < off + n:
+                buf = os.pread(fi, min(16 << 20, off + n - pos), pos)
+                if not buf:
+                    raise OSError(f"short read of {a} at {pos}")
+                os.pwrite(fo, buf, pos)
+                pos += len(buf)
+        finally:
+            os.close(fi)
+            os.close(fo)
+        with lock:
+            done[0] += n
+            if done[0] - done[1] >= 8 << 30:
+                done[1] = done[0]
+                log(f"  copy: {done[0] / 2**30:.0f} of {total / 2**30:.0f} GiB, {done[0] / 2**20 / max(time.time() - t, 1e-6):.0f} MB/s")
+
+    with ThreadPoolExecutor(threads) as pool:
+        list(pool.map(work, jobs))
+    for f in os.listdir(dst):
+        assert os.path.getsize(os.path.join(dst, f)) == os.path.getsize(os.path.join(src, f)), f
+    log(f"  copied {total / 2**30:.1f} GiB in {time.time() - t:.0f} s "
+        f"({total / 2**20 / max(time.time() - t, 1e-6):.0f} MB/s, {threads} readers)")
+    return dst
+
+
 def ensure_bitsandbytes(log=print):
     """bitsandbytes for the 4-bit readers: the image's own, else the wheel shipped with the public 27B reader assets."""
     try:
@@ -137,22 +189,29 @@ def ensure_bitsandbytes(log=print):
 
 def load_model_4bit(path, log=print):
     """NF4 over two GPUs (half of the layers on each); the LoRA is added at run time, see attach_lora."""
-    from transformers import AutoConfig, AutoModel, BitsAndBytesConfig
+    import transformers
+    from transformers import AutoModel, BitsAndBytesConfig
 
     ensure_bitsandbytes(log)
-    cfg = AutoConfig.from_pretrained(path)
-    tc = cfg.text_config if hasattr(cfg, "text_config") else cfg
-    nl = tc.num_hidden_layers
+    cj = json.load(open(os.path.join(path, "config.json")))
+    nl = (cj.get("text_config") or cj)["num_hidden_layers"]
     two = torch.cuda.device_count() >= 2
     dmap = {"embed_tokens": 0, "rotary_emb": 0, "embed_dropout": 0, "norm": 1 if two else 0}
     dmap.update({f"layers.{i}": (0 if (i < nl // 2 or not two) else 1) for i in range(nl)})
-    if getattr(cfg, "quantization_config", None):
-        # a copy saved in NF4 already (kaggle/bicluster/build_nf4.py): 14 GB to read instead of 47 GB to read and quantise
-        model = AutoModel.from_pretrained(path, device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
-    else:
-        q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.float16,
-                               bnb_4bit_use_double_quant=False)
-        model = AutoModel.from_pretrained(path, quantization_config=q, device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
+    kw = dict(device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
+    if "quantization_config" not in cj:
+        # (a copy saved in NF4 already, kaggle/bicluster/build_nf4.py, is 14 GB to read instead of 47 GB to read and quantise)
+        kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                                       bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=False)
+    try:
+        model = AutoModel.from_pretrained(path, **kw)
+    except (ValueError, KeyError) as e:
+        # the text model of a multimodal checkpoint saved on its own (Gemma-4): AutoModel may not map its config
+        cls = getattr(transformers, (cj.get("architectures") or [""])[0], None)
+        if cls is None:
+            raise
+        log("  bicl base: AutoModel refused the config, loading", cls.__name__, "|", repr(e)[:120])
+        model = cls.from_pretrained(path, **kw)
     model.eval()
     log("  bicl base (NF4)", type(model).__name__, "layers", nl, "gpu GiB",
         [round(torch.cuda.memory_allocated(i) / 2**30, 2) for i in range(torch.cuda.device_count())])
@@ -253,11 +312,20 @@ def merge_lora(model, adapter_file, scale):
 
 
 class Reader:
-    def __init__(self, model, cfg, heads, split=None):
+    def __init__(self, model, cfg, heads, split=None, window=None):
         self.model, self.cfg = model, cfg
         self.layers = list(cfg["layers"])
         layers = _layers_of(model)
+        self.n_layers = len(layers)
         self.dev = next(layers[0].parameters()).device
+        # window: on the model's sliding-attention layers a token sees only cluster tokens closer than `window`
+        # (None: every layer sees the whole cluster)
+        self.window = window
+        self.window_hooks = []
+        if window:
+            types = list(model.config.layer_types)
+            self.window_hooks = [l.register_forward_pre_hook(self._local(t == "sliding_attention"))
+                                 for l, t in zip(layers, types)]
         self.hooks = [layers[li - 1].register_forward_hook(self._hook(li)) for li in self.layers[:-1]]
         # One pack per GPU at a time: a thread takes gate 0 before the first layer and trades it for gate 1 at the
         # first layer that lives on the second GPU.
@@ -276,8 +344,14 @@ class Reader:
         self.mean_norm = [(heads[f"mean_norms.{i}.weight"].float(), heads[f"mean_norms.{i}.bias"].float()) for i in range(nl)]
 
     def close(self):
-        for h in self.hooks:
+        for h in self.hooks + self.window_hooks:
             h.remove()
+
+    @staticmethod
+    def _local(flag):
+        def f(mod, args):
+            _TLS.local = flag
+        return f
 
     def _gate(self, k):
         def f(mod, args):
@@ -314,22 +388,33 @@ class Reader:
         _TLS.spans, _TLS.cap, _TLS.held = spans, {}, None
         cap = _TLS.cap
         emb = self.model.embed_tokens(torch.tensor([ids], device=self.model.embed_tokens.weight.device))
+        _TLS.calls, _TLS.local, _TLS.mask_local = 0, False, None
+        if self.window:
+            at = torch.arange(L)
+            _TLS.mask_local = (mask & ((at[:, None] - at[None, :]).abs() < self.window))[None, None]
         _TLS.mask = mask[None, None]
         try:
             self.model(inputs_embeds=emb.to(self.dev), position_ids=torch.tensor([pos], device=self.dev))
         finally:
-            _TLS.mask = None
+            _TLS.mask = _TLS.mask_local = None
+            _TLS.local = False
             if self.gates and _TLS.held is not None:
                 self.gates[_TLS.held].release()
                 _TLS.held = None
+        # every layer's attention must have gone through the override: a model that attends another way would be read
+        # with its causal mask, silently
+        if _TLS.calls < self.n_layers:
+            raise RuntimeError(f"attention override used {_TLS.calls} times for {self.n_layers} layers")
         scale = float(self.cfg.get("block_scale", 1.0))
         eos = [F.layer_norm(cap[k][0], cap[k][0].shape[-1:], *self.eos_norm[i]) for i, k in enumerate(self.layers)]
         mean = [F.layer_norm(cap[k][1], cap[k][1].shape[-1:], *self.mean_norm[i]) for i, k in enumerate(self.layers)]
         return (torch.cat(eos + mean, -1) * scale).numpy(), L
 
 
-def predict(spec, texts, groups, log=print):
-    """Log-probabilities of one reader for every text: dict(plain (N, 18), cent (N, 18), multi (N,) bool, seconds)."""
+def predict(spec, texts, groups, log=print, model=None):
+    """Log-probabilities of one reader for every text: dict(plain (N, 18), cent (N, 18), multi (N,) bool, seconds).
+
+    model: a base that is loaded already, with this checkpoint's LoRA on it (several readings of one load)."""
     from transformers import AutoTokenizer
 
     t0 = time.time()
@@ -352,15 +437,28 @@ def predict(spec, texts, groups, log=print):
                for cl in clusters]
     packs = make_packs(lengths, spec.get("pack_tokens", 2048 if spec.get("quant_4bit") else 1280))
     install()
-    if spec.get("quant_4bit"):
-        model = load_model_4bit(spec["path"], log)
+    if model is not None:
+        n = -1
+    elif spec.get("quant_4bit"):
+        local = None
+        if spec.get("precopy"):     # an NF4 copy on a notebook-output mount: copy it with several readers, then load
+            local = f"/tmp/bicl-base-{spec['name']}"
+            try:
+                fast_copy(spec["path"], local, log)
+            except Exception as e:  # noqa: BLE001
+                log("  bicl: the copy failed, loading from the mount:", repr(e)[:160])
+                shutil.rmtree(local, ignore_errors=True)
+                local = None
+        model = load_model_4bit(local or spec["path"], log)
+        if local:
+            shutil.rmtree(local, ignore_errors=True)
         n = attach_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
     else:
         model = load_model(spec["path"], log)
         n = merge_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
     log(f"  bicl {spec['name']}: {n} LoRA pairs merged, {len(clusters)} clusters in {len(packs)} packs, "
         f"{sum(lengths)} tokens, load {time.time() - t0:.0f} s")
-    reader = Reader(model, cfg, heads)
+    reader = Reader(model, cfg, heads, window=spec.get("window"))
     Z = np.zeros((len(texts), heads["plain.weight"].shape[1]), np.float32)
     t1, stat = time.time(), dict(tok=0, halved=0, packs=0)
     workers = int(spec.get("workers", 2)) if reader.gates else 1

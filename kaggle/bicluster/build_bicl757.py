@@ -35,7 +35,9 @@ READERS = {
     # so whole clusters of four need a higher cluster cap than the other readers' 1,280 tokens
     "bicl_gemma": ("cluster_gemma4_31b_soup3_v21r_final", 0.2652, 0.9116, "gemma"),
 }
-NF4_KERNEL = "omerfarukmerey/ntl-mistral-nf4"
+# the first copy kernel (ntl-mistral-nf4, made public with the 0.769 notebook on 12-23) was deleted an hour later;
+# this is the same build as a second, private kernel (build_nf4.py mistral -p)
+NF4_KERNEL = "omerfarukmerey/ntl-mistral-nf4-p"
 GEMMA_KERNEL = "omerfarukmerey/ntl-gemma-nf4"
 GEMMA_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True, "gpu0_layers": 26}
 # The Gemini-Flash specialist of the same team (stupidxie/ntl-v20-models): published lam 0.25, temperature 1.2598,

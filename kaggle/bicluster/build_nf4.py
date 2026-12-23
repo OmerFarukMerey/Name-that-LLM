@@ -24,7 +24,13 @@ import bicl_reader
 NAME, CKPT, FIND, OUT = "__NAME__", "__CKPT__", "__FIND__", "/kaggle/working/__TAG__-nf4"
 t0 = time.time()
 log = lambda *a: print(f"[{time.time() - t0:6.0f}s]", *a, flush=True)
-base = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if FIND in p)[0])
+import threading
+_wd = threading.Timer(4500, lambda: (print("WATCHDOG: 75 minutes, stopping", flush=True), os._exit(1)))
+_wd.daemon = True
+_wd.start()
+src = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if FIND in p)[0])
+# several readers at once and a local copy: 58 GiB took 939 s this way, where 47 GB read through from_pretrained took 2,030 s
+base = bicl_reader.fast_copy(src, "/tmp/__TAG__-base", log, threads=12)
 model = bicl_reader.load_model_4bit(base, log)
 log("loaded; saving")
 model.save_pretrained(OUT, safe_serialization=True, max_shard_size="4GB")
@@ -33,6 +39,7 @@ for f in os.listdir(base):
         shutil.copy(os.path.join(base, f), os.path.join(OUT, f))
 del model
 import gc; gc.collect(); torch.cuda.empty_cache()
+shutil.rmtree(base, ignore_errors=True)
 size = sum(os.path.getsize(os.path.join(OUT, f)) for f in os.listdir(OUT))
 log("saved", sorted(os.listdir(OUT)), f"{size / 2**30:.2f} GiB")
 assert "quantization_config" in json.load(open(os.path.join(OUT, "config.json")))
@@ -56,6 +63,7 @@ acc = float((r["plain"].argmax(1) == y).mean())
 log(f"reader on the NF4 copy: in-sample accuracy {acc:.3f} on {len(tr)} train rows, {time.time() - t:.0f} s including the load")
 assert acc >= 0.8, acc
 np.savez("/kaggle/working/nf4_check.npz", ids=tr.id.values.astype("U"), plain=r["plain"], cent=r["cent"])
+_wd.cancel()
 '''
 
 
@@ -197,9 +205,10 @@ _wd.cancel()
 '''
 
 
-def build(tag):
+def build(tag, suffix=""):
+    """suffix: a second kernel for the same copy (the first Mistral one was deleted on 2026-12-23: 'ntl-mistral-nf4-p')."""
     name_, ckpt, model, find, _ = READERS[tag]
-    name = f"ntl-{tag}-nf4"
+    name = f"ntl-{tag}-nf4{suffix}"
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
     cells = [{"cell_type": "markdown", "metadata": {}, "source":
               f"# {name}\n\nexp099: an NF4 copy of `{model}` for the Bi-Cluster reader `{ckpt}`, with a check of the "
@@ -223,4 +232,4 @@ def build(tag):
 
 
 if __name__ == "__main__":
-    build(sys.argv[1] if len(sys.argv) > 1 else "mistral")
+    build(sys.argv[1] if len(sys.argv) > 1 else "mistral", sys.argv[2] if len(sys.argv) > 2 else "")

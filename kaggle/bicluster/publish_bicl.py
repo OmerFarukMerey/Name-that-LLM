@@ -31,6 +31,10 @@ U = dict(
     mistral="https://www.kaggle.com/models/mistral-ai/mistral-small-24b",
     p764="https://www.kaggle.com/code/omerfarukmerey/0-764-bi-cluster-readers-from-public-weights",
     nf4="https://www.kaggle.com/code/omerfarukmerey/ntl-mistral-nf4",
+    p769="https://www.kaggle.com/code/omerfarukmerey/0-769-three-bi-cluster-readers-mistral-nf4",
+    gemma="https://www.kaggle.com/models/google/gemma-4",
+    dennis="https://www.kaggle.com/code/dennis6886/name-that-llm-glm-review-and-sibling-odds",
+    artkoo="https://www.kaggle.com/code/artkoo/0-770-bi-cluster-readers-improved-groups-of-6",
 )
 text = lambda c: c["source"] if isinstance(c["source"], str) else "".join(c["source"])
 
@@ -319,6 +323,138 @@ preview, the input checks and the readers' self-check; Kaggle's rerun on the hid
 """
 
 
+def header4(title, score, top, lb):
+    """The four-reader notebook (the 0.769 + the Gemma-4 31B reader, without the native-q8 step). Its two NF4 copies are
+    outputs of private kernels (the user asked for this notebook only, 2026-12-24), so the page says how to make them."""
+    rows = "\n".join(f"| {a} | {b} |" for a, b in lb)
+    return f"""# {title}
+
+**Public LB {score}** (best public notebook when this scored: {top}; [0.770]({U['artkoo']}) when it was published) · T4 ×2 ·
+internet off · the scored run took under 5 h 15 min
+
+**In short.** This is our [0.769 notebook]({U['p769']}) with a fourth and larger reader. stupidxie's team ("Yang Kuang
+Ou") published the *weights* of five "Bi-Cluster" readers: language models that read all answers to one prompt together
+and name the author of each. They came without inference code, which our [0.764 notebook]({U['p764']}) rebuilt. Here four
+of the five read the test set: Phi-4, Qwen3-14B, Mistral-Small-24B and, new, **Gemma-4 31B**. The Gemma reader is worth
+**+0.006** on the leaderboard (0.767 → {score}, the same notebook without and with it). The time for it comes from
+dropping the native-q8 step, about an hour of work that no longer helped once the readers were in.
+
+> **Two inputs are not public.** The 4-bit copies of the Mistral and Gemma bases are outputs of two private notebooks of
+> ours, so a fork of this page does not run as it is. They contain nothing but public models in NF4: section 7 says how
+> to make your own copies, and the code picks them up without a change.
+
+## 1. What changed from the 0.769 notebook
+
+| | 0.769 notebook | this notebook |
+|---|---|---|
+| Readers | Phi-4, Qwen3-14B, Mistral-24B | the same + **Gemma-4 31B** |
+| Reader weights | 0.118 / 0.154 / 0.299 | 0.150 / 0.123 / 0.299 / 0.265 |
+| Share of the readers' vote | 21 / 27 / 52 % | 18 / 15 / 36 / 32 % |
+| Native-q8 step after the blend | share 0.40 | off (about 62 minutes less) |
+
+* **The Gemma reader** is `cluster_gemma4_31b_soup3_v21r_final` from [stupidxie/ntl-v24-assets]({U['v24']}), with the
+  weight and temperature of the team's [published spec]({U['audit']}).
+* **Phi-4 against Qwen3-14B**: their two weights keep their sum and are split 55 / 45, which public forks of the 0.764
+  notebook found first ([dennis6886]({U['dennis']})).
+* **Everything else is the same**: the lean base (Qwen3.8-27B reader, DeBERTa, n-gram core), the readers' share of 0.7 in
+  the base blend, and every later stage of the public line (GLM and Kimi likelihood stages, class-tag reader, ATLAS,
+  reviews, Flash gate). The code cells below are byte for byte the version that scored {score}.
+
+## 2. A 31B reader on two T4s
+
+* **Only the text model.** Gemma-4 31B is a 58 GiB multimodal checkpoint. The reader's LoRA was trained on its language
+  model, so the copy keeps that part alone: 18 GiB in NF4. The LoRA (410 pairs) is added at run time by a hook on every
+  adapted linear layer, `out + scale · B(A x)`, as for the Mistral reader.
+* **Uneven split.** GPU 0 also holds the 2.8 GiB embedding table, so it gets 26 of the 60 layers and GPU 1 gets 34. The
+  peak in the commit run's check is 11.3 / 10.4 GiB.
+* **Copy first, then load.** Notebook outputs are mounted over the network, and `from_pretrained` reads them slowly.
+  Eight parallel readers bring the 18 GiB to local disk in about a minute and a half, and the model loads from there.
+* **The sliding windows do not matter here.** 50 of Gemma-4's 60 layers attend within a 1,024-token window, and the
+  checkpoint does not say whether its training kept that. On 143 training passages the loss is 0.5389 with the whole
+  cluster visible, 0.5389 with the 1,024 window and 0.5404 with a 512 window, so the whole cluster stays visible.
+* **A check that cannot fail silently.** The readers work without the causal mask, through a wrapper around
+  `scaled_dot_product_attention`. A model that attends another way would be read causally and just score badly, so every
+  forward now verifies that each layer's attention went through the wrapper.
+* **Speed**: about 345 tokens per second (Mistral 500, the two fp16 14B readers 880), or 33 minutes for the hidden test.
+
+## 3. The readers, briefly
+
+A Bi-Cluster reader reads all answers to one prompt *together*. The pipeline already groups the test passages by
+prompt; each group (up to four passages) becomes one sequence
+
+`Instruction: Compare the responses to the same prompt and identify the language model that generated each response.`
+`[Response 1] passage 1 [/Response]<eos> [Response 2] passage 2 [/Response]<eos> ...`
+
+read **without the causal mask**, so every token sees every passage of its prompt. For each passage, the state at its
+`<eos>` and the mean state over its own tokens are taken at eight depths, each through its own LayerNorm, concatenated
+and scaled by 0.25. A `plain` head classifies that vector and a `centered` head classifies the vector minus the mean of
+its cluster. The layout is in each checkpoint's `meta.json`; the open choices were settled by measuring the published
+heads on training passages the checkpoints had seen, and the [0.764 notebook]({U['p764']}) has that account.
+
+The readers' log-probabilities are averaged with the weights above and mixed into the base blend in log space,
+`log P' = 0.3 · log P_blend + 0.7 · log P_readers`, and every later stage reads the mixed blend.
+
+## 4. Leaderboard
+
+| Notebook | Public LB |
+|---|---:|
+{rows}
+
+Each row is one submission. The same code scores the same on this line, but 0.001 is only a couple of passages: the two
+steps from the large readers (+0.005 and +0.006) are the ones to trust, and the 0.002 between 0.769 and 0.767 is not.
+
+## 5. What a hold-out could and could not tell
+
+On 1,460 [fresh passages]({U['kirderf']}) generated after these checkpoints were trained (12 of the 18 classes), the
+Phi-4, Qwen3-14B and Mistral readers alone reach a balanced accuracy of 0.745, 0.737 and 0.744, against 0.728 for the
+whole public base ensemble. So each reader clearly works. But mixed into the base blend, the Mistral reader showed *no*
+gain on those passages, and on the leaderboard it was worth +0.005. A hold-out of this size can show that a reader works;
+it cannot rank changes worth half a point. The Gemma reader was therefore only checked for a correct forward (0.839 on
+143 training passages it had seen, against 0.85 to 0.89 for the other three on a smaller sample) and then given a slot.
+
+The native-q8 step was the opposite case. After the readers it moved the same hold-out from 0.781 to 0.779, so its hour
+was free to spend.
+
+## 6. Also tried
+
+* **A smaller native-q8 step instead of none** (share 0.20, three readers, 55 / 45): 0.763. With four readers it ran past
+  the 9-hour limit.
+* **One author per prompt, exactly**: moving each prompt group to the exact marginals of "all authors distinct" scored
+  0.753 on the two-reader notebook, 0.011 lower, although the hold-outs liked it.
+* **Run time is a lottery.** This run took under 5 h 15 min; a three-reader version that does less work exceeded 9 hours
+  on the same day. If yours times out, submit it again before changing it.
+
+## 7. Running it
+
+1. **Make the two model copies** (once, 35 to 45 minutes each on T4 ×2). Load
+   [Mistral-Small-24B-Base-2501]({U['mistral']}) and [Gemma-4 31B]({U['gemma']}) with bitsandbytes in NF4 (fp16 compute,
+   no double quantisation) and `save_pretrained` them to folders named `mistral-nf4` and `gemma-nf4`, with the tokenizer
+   files next to the weights. For Gemma, save only the `language_model` part, with the quantisation settings kept in its
+   `config.json`. Any notebook output or dataset will do: the cell after the input checks looks for
+   `mistral-nf4/config.json` and `gemma-nf4/config.json` anywhere under `/kaggle/input`, and stops if one is missing.
+2. **Attach them with the inputs below**, choose GPU T4 ×2 and Internet off, then *Save Version → Save & Run All* and
+   submit that version. The three visible test rows only run a format preview, the input checks and a self-check of the
+   two large readers on training passages (0.887 for Mistral, 0.868 for Gemma); Kaggle's rerun on the hidden rows runs
+   everything. A reader that cannot load, runs out of memory or would start too late is skipped and logged.
+
+## Credits
+
+* **stupidxie and team "Yang Kuang Ou"** (stupidxie, yangkuangou, derrickkwan, isahht): the Bi-Cluster readers, their
+  [weights]({U['v24']}) and the [pipeline spec]({U['audit']}). All the reader quality is theirs; these notebooks only
+  rebuild the forward. **Google**: [Gemma-4 31B]({U['gemma']}), and **Mistral AI**:
+  [Mistral-Small-24B-Base-2501]({U['mistral']}), both Apache 2.0.
+* **Vladislav Lavrentev (lightningv08)**: the [0.756 pipeline]({U['lv']}) that everything after the base blend is.
+  **Marat Saratov**: the [0.756 line + Flash Morphology Gate]({U['fg']}) notebook our fork starts from.
+  **evereschen**: the [Flash Morphology Gate]({U['gate']}). **Kydyrbek Kozykorpesh (kozykappa)**, **banany338** and
+  **sssskilo (wellkilo)**: the [lower]({U['kozy']}) [Kimi probe]({U['banany']}) [weight]({U['wellkilo']}).
+  **dennis6886**: the [55 / 45 split]({U['dennis']}) of the two 14B readers.
+* **kirderf** and **coltondowning**: the fresh generations ([1]({U['kirderf']}), [2]({U['colton']})) used as hold-outs.
+* Everyone credited in lightningv08's credits section at the end of this notebook; each input keeps its own licence.
+  **Built with Llama.** Llama 3.1 is licensed under the [Llama 3.1 Community License](https://www.llama.com/llama3_1/license/)
+  (Copyright © Meta Platforms, Inc.) and its [Acceptable Use Policy](https://www.llama.com/llama3_1/use-policy/).
+"""
+
+
 READER_MD = """## The Bi-Cluster readers
 
 `bicl_reader.py` is the reader (sequence layout, attention override, pooling, heads, packing, two-thread reading);
@@ -346,7 +482,8 @@ def build(variant, score, scored, opts):
     one = lambda start: next(i for i, c in enumerate(cells) if c["cell_type"] == "code" and c["source"].startswith(start))
     r, inf = one("%%writefile bicl_reader.py"), one("%%writefile infer.py")
     assert r < inf
-    head = header3(title, score, opts["top"], opts["lb"]) if opts.get("readers") == 3 else \
+    by_readers = {3: header3, 4: header4}.get(opts.get("readers"))
+    head = by_readers(title, score, opts["top"], opts["lb"]) if by_readers else \
         header(title, score, opts["share"], opts["lean"], opts["top"], opts["lb"])
     out = [md(head)] + cells[1:r] + [md(READER_MD)] \
         + cells[r:inf] + [md(INFER_MD)] + cells[inf:]

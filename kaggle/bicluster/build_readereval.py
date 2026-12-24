@@ -34,6 +34,15 @@ READERS.update({
               "nyxkrage-uploaded", False),
     "q14r": ("bicl_q14_rev", "cluster_q14_soup_v20_v18r_final", "qwen-lm/qwen-3/Transformers/14b-base/1", "14b-base", False),
 })
+# exp109: the v23 soups of stupidxie/ntl-v20-models, 40-45% of each a newer training run (..._v23_448_reg) that none of the
+# readers in use contains. The 4-bit ones read our NF4 copies.
+READERS.update({
+    "phi4v23": ("bicl_phi4_v23", "cluster_phi4_v23_soup_final", "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1", "nyxkrage-uploaded", False),
+    "q14v23": ("bicl_q14_v23", "cluster_q14_v23_soup_final", "qwen-lm/qwen-3/Transformers/14b-base/1", "14b-base", False),
+    "mistralv23": ("bicl_mistral_v23", "cluster_mistral24b_v23_soup_final", "omerfarukmerey/ntl-mistral-nf4-p", "/mistral-nf4/", True),
+    "gemmav23": ("bicl_gemma_v23", "cluster_gemma4_31b_v23_soup_final", "omerfarukmerey/ntl-gemma-nf4", "/gemma-nf4/", True),
+    "olmov23": ("bicl_olmo_v23", "cluster_olmo32b_v23_soup_final", "omerfarukmerey/ntl-olmo-nf4", "/olmo-nf4/", True),
+})
 CLAUDE = ["claude-fable-5", "claude-opus-4-6", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5"]
 # family specialists of stupidxie/ntl-v20-models: tag -> (name, checkpoint folder, Kaggle model, folder to find it by, family)
 SPECIALISTS = {
@@ -71,12 +80,13 @@ both.to_csv("/kaggle/temp/re/query.csv", index=False)
 gtr = np.unique(tr.prompt_id, return_inverse=True)[1]
 np.save("/kaggle/temp/re/groups_both.npy", np.concatenate([gtr, z["groups"] + gtr.max() + 1]))
 ytr = tr.model.map({l: i for i, l in enumerate(labels)}).to_numpy()
-v24 = next(p for p in ("/kaggle/input/datasets/stupidxie/ntl-v24-assets", "/kaggle/input/ntl-v24-assets") if os.path.isdir(p))
+root = lambda d: next((p for p in (f"/kaggle/input/datasets/stupidxie/{d}", f"/kaggle/input/{d}") if os.path.isdir(p)), "")
 n = len(tr)
 
 for name, ckpt, find, quant in SPECS:
     base = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if find in p)[0])
-    spec = dict(name=name, path=base, ckpt=f"{v24}/{ckpt}/{ckpt}", quant_4bit=quant, labels=labels, reverse=name.endswith("_rev"))
+    ck = next(p for p in (f"{root('ntl-v24-assets')}/{ckpt}/{ckpt}", f"{root('ntl-v20-models')}/{ckpt}") if os.path.isfile(p + "/meta.json"))
+    spec = dict(name=name, path=base, ckpt=ck, quant_4bit=quant, labels=labels, reverse=name.endswith("_rev"), precopy=quant, max_cluster_tokens=1900 if quant else 1280)
     print("==", name, base, flush=True)
     t = time.time()
     tmp = f"/kaggle/temp/re/{name}.npz"
@@ -146,9 +156,10 @@ def build(tags):
             "enable_internet": False,
             "dataset_sources": ["stupidxie/ntl-v24-assets", "kirderf/ntl-proxy-gens",
                                 "lightningv08/ntl-olmo2-native24-final-inference-assets"]
-            + (["stupidxie/ntl-v20-models"] if spec_tags else []),
-            "competition_sources": ["name-that-llm"], "kernel_sources": [SOURCE],
-            "model_sources": sorted({READERS[t][2] for t in tags} | {SPECIALISTS[t][2] for t in spec_tags}),
+            + (["stupidxie/ntl-v20-models"] if spec_tags or any("_v23_" in READERS[t][1] for t in tags) else []),
+            "competition_sources": ["name-that-llm"],
+            "kernel_sources": [SOURCE] + sorted({READERS[t][2] for t in tags if READERS[t][2].startswith("omerfarukmerey/")}),
+            "model_sources": sorted({READERS[t][2] for t in tags if not READERS[t][2].startswith("omerfarukmerey/")} | {SPECIALISTS[t][2] for t in spec_tags}),
             "docker_image": DOCKER, "machine_shape": "NvidiaTeslaT4",
             "keywords": []}
     (out / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

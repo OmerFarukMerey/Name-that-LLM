@@ -127,6 +127,59 @@ def test_preloaded_base_and_window(setup, monkeypatch):
     assert np.abs(narrow["plain"] - ref["plain"]).max() > 1e-3
 
 
+def test_limited_cross_attention(setup, monkeypatch):
+    """`cross`: the passages of a cluster see each other in the first layers only; `content`: they see each other's text only."""
+    spec, texts, groups = setup
+    _float32(monkeypatch)
+    from transformers import AutoModel
+
+    quiet = lambda *a: None
+    model = AutoModel.from_pretrained(spec["path"]).eval()
+    ck = Path(spec["ckpt"])
+    cfg = json.loads((ck / "meta.json").read_text())["cfg"]
+    bicl_reader.merge_lora(model, str(ck / "adapter" / "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
+    read = lambda t, **kw: bicl_reader.predict(dict(spec, **kw), t, groups, quiet, model=model)["plain"]
+    ref = read(texts)
+    assert np.abs(read(texts, cross=1.0) - ref).max() < 1e-6
+    mates = np.flatnonzero(groups == 1)                         # three passages of one prompt
+    # the same words in another order: lengths and positions of the others stay
+    other = [" ".join(reversed(t.split())) if i == mates[2] else t for i, t in enumerate(texts)]
+    for kw, sees in ((dict(cross=1.0), True), (dict(cross=0.5), True), (dict(cross=0.25), True), (dict(cross=0.0), False), (dict(content=True), True)):
+        a, b = read(texts, **kw), read(other, **kw)
+        moved = np.abs(a - b).max(1) > 1e-5
+        assert moved[mates[2]] and moved[mates[:2]].all() == sees and moved[mates[:2]].any() == sees, kw
+        assert not moved[groups != 1].any()
+        packed = bicl_reader.predict(dict(spec, pack_tokens=1, **kw), texts, groups, quiet, model=model)["plain"]
+        assert np.abs(packed - a).max() < 1e-4                  # packs equal single clusters
+    assert min(np.abs(read(texts, cross=0.5) - ref).max(), np.abs(read(texts, content=True) - ref).max()) > 1e-4
+    # content: another passage's markers cannot be seen: the masks themselves
+    seen = {}
+
+    class Spy(bicl_reader.Reader):
+        def read_pack(self, clusters):
+            orig = bicl_reader._ORIG_SDPA
+
+            def sdpa(q, k, v, attn_mask=None, **kw):
+                seen.setdefault(len(seen), attn_mask[0, 0].clone())
+                return orig(q, k, v, attn_mask=attn_mask, **kw)
+
+            monkeypatch.setattr(bicl_reader, "_ORIG_SDPA", sdpa)
+            try:
+                return super().read_pack(clusters)
+            finally:
+                monkeypatch.setattr(bicl_reader, "_ORIG_SDPA", orig)
+
+    monkeypatch.setattr(bicl_reader, "Reader", Spy)
+    bicl_reader.predict(dict(spec, cross=0.5, content=True, pack_tokens=10**6), texts[:2], np.zeros(2, int), quiet, model=model)
+    tok = transformers.AutoTokenizer.from_pretrained(spec["path"])
+    ids, spans = bicl_reader.build_cluster(cfg, [tok(texts[i], add_special_tokens=False).input_ids[: cfg["max_pass_len"]] for i in range(2)])
+    (s1, e1, x1), (s2, e2, x2), h = spans[0], spans[1], len(cfg["header_ids"])
+    first, last = seen[0], seen[NL - 1]
+    assert first.shape == (len(ids), len(ids)) and not torch.equal(first, last)
+    assert first[s1:e1, s2:e2].all() and not first[s1:e1, x2].any() and not first[x1, s2:e2].any() and not first[s2:e2, x1].any() and first[x1, s1:x1 + 1].all()
+    assert first[:, :h].all() and last[:, :h].all() and not last[h:x1 + 1, x1 + 1:].any() and not last[x1 + 1:, h:x1 + 1].any() and last[x1 + 1:, x1 + 1:].all()
+
+
 def test_override_check_fires(setup, monkeypatch):
     spec, texts, groups = setup
     from transformers import AutoModel

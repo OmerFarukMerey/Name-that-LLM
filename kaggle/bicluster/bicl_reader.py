@@ -316,7 +316,7 @@ def merge_lora(model, adapter_file, scale):
 
 
 class Reader:
-    def __init__(self, model, cfg, heads, split=None, window=None):
+    def __init__(self, model, cfg, heads, split=None, window=None, cross=None, content=False):
         self.model, self.cfg = model, cfg
         self.layers = list(cfg["layers"])
         layers = _layers_of(model)
@@ -330,6 +330,13 @@ class Reader:
             types = list(model.config.layer_types)
             self.window_hooks = [l.register_forward_pre_hook(self._local(t == "sliding_attention"))
                                  for l, t in zip(layers, types)]
+        # cross: the share of the layers, from the first one on, in which the passages of a cluster see each other; after
+        # them a passage sees the header and itself (None: every layer). content: other passages show their text only,
+        # not their markers and <eos>, and these look at their own passage only.
+        self.cross, self.content = cross, content
+        assert not (window and (cross is not None or content))
+        if cross is not None:
+            self.window_hooks = [l.register_forward_pre_hook(self._local(i >= round(cross * len(layers)))) for i, l in enumerate(layers)]
         self.hooks = [layers[li - 1].register_forward_hook(self._hook(li)) for li in self.layers[:-1]]
         # One pack per GPU at a time: a thread takes gate 0 before the first layer and trades it for gate 1 at the
         # first layer that lives on the second GPU.
@@ -377,10 +384,13 @@ class Reader:
     @torch.no_grad()
     def read_pack(self, clusters_tok):
         """clusters_tok: list of clusters, each a list of passage token-id lists. Returns Z (n_passages, 2 * nl * D)."""
-        ids, pos, spans, bounds = [], [], [], []
+        ids, pos, spans, bounds, part = [], [], [], [], []
         for tok_ids in clusters_tok:
             c_ids, c_spans = build_cluster(self.cfg, tok_ids)
             off = len(ids)
+            part += [0] * len(self.cfg["header_ids"])           # 0: a header; k: the k-th passage of the pack with its markers
+            for _, _, x in c_spans:
+                part += [max(part) + 1] * (off + x + 1 - len(part))
             bounds.append((off, off + len(c_ids)))
             spans += [(s + off, e + off, x + off) for (s, e, x) in c_spans]
             ids += c_ids
@@ -396,6 +406,16 @@ class Reader:
         if self.window:
             at = torch.arange(L)
             _TLS.mask_local = (mask & ((at[:, None] - at[None, :]).abs() < self.window))[None, None]
+        if self.cross is not None or self.content:
+            part, text = torch.tensor(part), torch.zeros(L, dtype=torch.bool)
+            for s, e, _ in spans:
+                text[s:e] = True
+            head = part == 0
+            own = mask & ((part[:, None] == part[None, :]) | head[None, :])
+            if self.cross is not None:
+                _TLS.mask_local = own[None, None]
+            if self.content:
+                mask = mask & (own | head[:, None] | (text[:, None] & text[None, :]))
         _TLS.mask = mask[None, None]
         try:
             self.model(inputs_embeds=emb.to(self.dev), position_ids=torch.tensor([pos], device=self.dev))
@@ -462,7 +482,7 @@ def predict(spec, texts, groups, log=print, model=None):
         n = merge_lora(model, os.path.join(ck, "adapter", "adapter_model.safetensors"), cfg["alpha"] / cfg["r"])
     log(f"  bicl {spec['name']}: {n} LoRA pairs merged, {len(clusters)} clusters in {len(packs)} packs, "
         f"{sum(lengths)} tokens, load {time.time() - t0:.0f} s")
-    reader = Reader(model, cfg, heads, window=spec.get("window"))
+    reader = Reader(model, cfg, heads, window=spec.get("window"), cross=spec.get("cross"), content=bool(spec.get("content")))
     Z = np.zeros((len(texts), heads["plain.weight"].shape[1]), np.float32)
     t1, stat = time.time(), dict(tok=0, halved=0, packs=0)
     workers = int(spec.get("workers", 2)) if reader.gates else 1

@@ -261,6 +261,137 @@ def bicl_open_rows(tau):
 '''), ('''        assert len(rows) == len(test) and z["plain"].shape == (len(test), 18)
 ''', '''        assert (spec.get("open_below") or len(rows) == len(test)) and z["plain"].shape == (len(rows), 18)
 ''')]
+# second_look (exp110c, exp111, exp120): the passages whose GLM decision is least certain after the likelihood stage are read by
+# Kimi-K3 as well (before its usual queue, in the same pass), and their update is computed again with a head that sees
+# Kimi's likelihoods (glm_second.py), fitted on the official passages of ntl-kimi-train. Any problem keeps the decisions.
+KIMI_TRAIN_KERNEL = "omerfarukmerey/ntl-kimi-train"
+KIMI_EXTRA_POSITIONS = 46_000
+SECOND_STAGE = ('''    assert np.isfinite(zl_post).all()
+
+    before = zl.argmax(1)
+''', '''    assert np.isfinite(zl_post).all()
+    np.savez(
+        Path(a.work) / "stage_internals.npz", ids=np.asarray(ids, dtype=str), labels=np.asarray(labels, dtype=str), sel=np.asarray(sel),
+        ll=ll, base=zl, w18=cal_info["w18"], w3=cal_info["w3"], alpha=a.hybrid_alpha, ramp=ramp,
+    )
+
+    before = zl.argmax(1)
+''')
+SECOND_FEATURES = ('''        XT = paired_matrix(flash, main[:kept], texts[:kept], spec)
+''', '''        XT = paired_matrix(flash, main[:kept], texts[:kept], spec)
+        np.savez(Path(a.work) / "glm_features.npz", rows=np.asarray(order[:kept]), X=XT, columns=np.array(spec["features_54"] + spec["features_61"]))
+''')
+SECOND_QUEUE = ('''    rows, seqs, splits = prepare_pass(frame, queue, tokenizer, prefix, devices, plan.KIMI_POSITIONS)
+    compare = can_compare[rows]
+    full = int(compare.sum()) >= 24
+''', '''    first = np.load(os.environ["NTL_KIMI_FIRST"]) if os.environ.get("NTL_KIMI_FIRST") else np.zeros(0, np.int64)
+    both = np.concatenate([first, queue[~np.isin(queue, first)]])
+    limit = plan.KIMI_POSITIONS + (KIMI_EXTRA_POSITIONS if len(first) else 0)
+    rows, seqs, splits = prepare_pass(frame, both, tokenizer, prefix, devices, limit)
+    compare = can_compare[rows]
+    full = len(first) > 0 or int(compare.sum()) >= 24
+''')
+SECOND_VALUES = ('''    states, lp = restore(values, len(rows), seqs, splits, cfg.H, full)
+''', '''    states, lp = restore(values, len(rows), seqs, splits, cfg.H, full)
+    if len(first):
+        logp = [None] * len(rows)
+        for group, (_, block) in zip(values, splits, strict=True):
+            for j, i in enumerate(block):
+                logp[i] = np.asarray(group["logp"][j], np.float64)
+        np.savez(os.environ["NTL_KIMI_FIRST"] + ".read.npz", rows=rows, logp=np.concatenate(logp), offsets=np.concatenate([[0], np.cumsum([len(v) for v in logp])]))
+        keep = np.isin(rows, queue)
+        if not keep.any():
+            raise ValueError("Only second-look passages were read")
+        rows, states, lp, compare = rows[keep], states[keep], lp[keep], compare[keep]
+''')
+SECOND_BEFORE = r'''# The passages whose GLM decision is least certain: Kimi reads them first, for a second look.
+if not FAST_COMMIT and USE_KIMI and _report.get("status") == "applied":
+    try:
+        import glm_second
+        _first = glm_second.uncertain(_post, _v1_sel_mask, labels, __SHARE__)
+        np.save("/kaggle/temp/kimi_first.npy", _first.astype(np.int64))
+        os.environ["NTL_KIMI_FIRST"] = "/kaggle/temp/kimi_first.npy"
+        print("second look:", len(_first), "passages for Kimi", flush=True)
+    except Exception as _e:
+        print("no second look:", repr(_e)[:200], flush=True)
+'''
+SECOND_AFTER = r'''# Second look at the least certain GLM decisions, with Kimi's likelihoods.
+import glob
+import glm_second
+
+
+def second_look(train_csv, features, kimi_train, work, kimi_read, base, post, refined, decisions, texts, labels, ids):
+    '''+"'''"+r'''(rows, new posterior rows, new labels) for the passages whose stage decision changes.'''+"'''"+r'''
+    from kimi_plan import can_write
+    with np.load(work + "/stage_internals.npz", allow_pickle=False) as z:
+        s = {k: z[k] for k in z.files}
+    with np.load(work + "/glm_features.npz", allow_pickle=False) as z:
+        X, xrows, columns = z["X"], z["rows"], z["columns"].tolist()
+    assert s["ids"].tolist() == ids and np.array_equal(xrows, s["sel"])
+    order = [s["labels"].tolist().index(c) for c in labels]
+    ll, zl = s["ll"][:, order], s["base"][:, order]
+    at = np.full(len(ids), -1)
+    at[s["sel"]] = np.arange(len(s["sel"]))
+    with np.load(kimi_read, allow_pickle=False) as z:
+        read, means = z["rows"], glm_second.kimi_means(z["logp"], z["offsets"])
+    use = (at[read] >= 0) & (np.diff(np.load(kimi_read, allow_pickle=False)["offsets"]) > 16)
+    rows, means = read[use], means[use]
+    with np.load(kimi_train, allow_pickle=False) as z:
+        tid, tmeans = z["ids"].astype(str), glm_second.kimi_means(z["logp"], z["offsets"])
+    tr = pd.read_csv(train_csv, dtype={"id": str}).set_index("id")
+    F = pd.read_parquet(features).set_index("id")
+    lp3 = glm_second.head(glm_second.design(F.loc[tid][columns].to_numpy(np.float64), columns, tmeans), tr.model.loc[tid].to_numpy(),
+                          glm_second.design(X[at[rows]], columns, means))
+    # the stage's own update first: it has to come out as the posterior it wrote
+    new = glm_second.update(zl[rows], ll[at[rows]], lp3, labels, float(s["w18"]), float(s["w3"]), float(s["alpha"]), s["ramp"][at[rows]])
+    from v1_stage import marginal_logodds
+    a = (float(s["alpha"]) + 0.10 * s["ramp"][at[rows]])[:, None]
+    old = zl[rows] + (1 - a) * float(s["w18"]) * ll[at[rows]] + a * float(s["w3"]) * marginal_logodds(ll[at[rows]], labels)
+    assert np.abs(old - post[rows]).max() < 1e-6, "the stage's update could not be reproduced"
+    glm = np.array([c in glm_second.GLM for c in labels])
+    out = []
+    for i, z0, z1 in zip(rows, old, new):
+        if z0.argmax() == z1.argmax():
+            continue
+        allowed = [j for j in np.argsort(-z1, kind="stable") if can_write(labels[j], texts[i])]
+        j = int(allowed[0]) if allowed else int(z1.argmax())
+        if not glm[j] and not glm[base[i].argmax()]:         # the pipeline's own choice among the other models
+            k = labels.index(refined[i])
+            j = k if not glm[k] and can_write(labels[k], texts[i]) else j
+        out.append((i, labels[j]))
+    return rows, new, out
+
+
+if FAST_COMMIT:
+    print("second look: train rows", len(np.load(glob.glob("/kaggle/input/**/kimi_int3_train_tokens.npz", recursive=True)[0])["ids"]), flush=True)
+elif os.path.exists("/kaggle/temp/kimi_first.npy.read.npz"):
+    try:
+        _t0 = time.time()
+        _now = validate_submission(OUT)
+        _rows, _new, _out = second_look(
+            os.path.join(DATA, "train.csv"), glob.glob("/kaggle/input/**/pb_train_int4_d9.parquet", recursive=True)[0],
+            glob.glob("/kaggle/input/**/kimi_int3_train_tokens.npz", recursive=True)[0], "/kaggle/temp/v1-work", "/kaggle/temp/kimi_first.npy.read.npz",
+            base_lp, _post, refined_preds, _now.model.to_numpy(), query_df.text.fillna("").astype(str).tolist(), labels, query_df.id.astype(str).tolist())
+        assert len(_out) <= 0.05 * len(_now), f"{len(_out)} changes are too many"
+        _names = _now.model.to_numpy(dtype=object, copy=True)
+        for _i, _c in _out:
+            _names[_i] = _c
+        _now["model"] = _names
+        _now.to_parquet("/kaggle/working/.second.parquet", index=False)
+        assert validate_submission("/kaggle/working/.second.parquet").model.tolist() == _names.tolist()
+        os.replace("/kaggle/working/.second.parquet", OUT)
+        _post[_rows] = _new
+        with np.load("/kaggle/temp/prefix-votes.npz", allow_pickle=False) as _v:
+            _v = {k: _v[k] for k in _v.files}
+        _v["logits"] = _post[:, [labels.index(c) for c in _v["labels"].tolist()]]
+        np.savez_compressed("/kaggle/temp/prefix-votes.npz", **_v)
+        print(f"second look: {len(_rows)} passages, {len(_out)} decisions changed, {time.time() - _t0:.0f} s", flush=True)
+    except Exception as _e:
+        print("second look left out:", repr(_e)[:300], flush=True)
+if not FAST_COMMIT:
+    _unchanged &= _base_ids == validate_submission(OUT).model.to_numpy()
+'''
+
 # split_above (exp114): the readers were trained on groups with one answer per model, and a mate of the same author costs them
 # 0.187 of accuracy; the hidden test repeats authors (exp113). Passages that the mix so far gives to one author with a
 # probability above the threshold are read in different clusters. On top of OPEN_RUNNER.
@@ -464,7 +595,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -581,8 +712,17 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         else:
             swap(cells, stage, '            "--max-cover",\n', f'            "{k}",\n            "{v}",\n            "--max-cover",\n')
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
-    for at, new in sorted([(run + 1, after_run), (inf, [code(reader), code(worker)]),
-                           (mounts + 1, [code(specs)])], reverse=True):
+    inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)]), (mounts + 1, [code(specs)])]
+    if second_look:
+        swap(cells, one(cells, "%%writefile v1_stage.py"), *SECOND_STAGE)
+        swap(cells, one(cells, "%%writefile paired_reader.py"), *SECOND_FEATURES)
+        work = one(cells, "%%writefile kimi_worker.py")
+        swap(cells, work, SECOND_QUEUE[0], SECOND_QUEUE[1].replace("KIMI_EXTRA_POSITIONS", str(KIMI_EXTRA_POSITIONS)))
+        swap(cells, work, *SECOND_VALUES)
+        vote = one(cells, "if not FAST_COMMIT:\n    kimi_report")
+        inserts += [(vote, [code("%%writefile glm_second.py\n" + (HERE / "glm_second.py").read_text(encoding="utf-8")), code(SECOND_BEFORE.replace("__SHARE__", str(second_look)))]),
+                    (vote + 1, [code(SECOND_AFTER)])]
+    for at, new in sorted(inserts, key=lambda v: v[0], reverse=True):
         cells[at:at] = new
     head = cells[0]
     assert head["cell_type"] == "markdown"
@@ -597,6 +737,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + (f"; up to {max_k} passages of a prompt read together" if max_k else "") + (f"; GLM stage {glm}" if glm else "")
         + (f"; the large readers read only prompt groups with a passage below {open_below}" if open_below else "")
         + (f"; passages that share their author with probability above {split_above} are read in different clusters" if split_above else "")
+        + (f"; the {second_look:.0%} least certain GLM decisions are taken again with Kimi-K3's likelihoods" if second_look else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
     out = dict(nb, cells=cells)
@@ -611,6 +752,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     if any(READERS[n][3] == "qwen32" for n in readers):
         m["kernel_sources"] = m["kernel_sources"] + [QWEN32_KERNEL]
         m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v20-models"]
+    if second_look:
+        m["kernel_sources"] = m["kernel_sources"] + [KIMI_TRAIN_KERNEL]
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
     d = HERE / name

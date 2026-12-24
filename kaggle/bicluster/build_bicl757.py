@@ -595,7 +595,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -722,6 +722,9 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         vote = one(cells, "if not FAST_COMMIT:\n    kimi_report")
         inserts += [(vote, [code("%%writefile glm_second.py\n" + (HERE / "glm_second.py").read_text(encoding="utf-8")), code(SECOND_BEFORE.replace("__SHARE__", str(second_look)))]),
                     (vote + 1, [code(SECOND_AFTER)])]
+    if cheap_distinct:          # exp123: Roman Tamrazov's last step (public), before the final audit cells
+        swap(cells, inf, "LP = {}\nif a.prefit_core:\n", 'np.savez("/kaggle/temp/whoami_groups.npz", ids=test.id.astype(str).to_numpy(dtype="U"), groups=Gte)\nLP = {}\nif a.prefit_core:\n')
+        inserts.append((one(cells, "from IPython.display import display\nresult = validate_submission(OUT)"), [code((HERE / "cheap_distinct_cell.py").read_text(encoding="utf-8"))]))
     for at, new in sorted(inserts, key=lambda v: v[0], reverse=True):
         cells[at:at] = new
     head = cells[0]
@@ -737,6 +740,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + (f"; up to {max_k} passages of a prompt read together" if max_k else "") + (f"; GLM stage {glm}" if glm else "")
         + (f"; the large readers read only prompt groups with a passage below {open_below}" if open_below else "")
         + (f"; passages that share their author with probability above {split_above} are read in different clusters" if split_above else "")
+        + ("; repeated labels of a family inside a prompt group are separated when it is cheap (Roman Tamrazov's step)" if cheap_distinct else "")
         + (f"; the {second_look:.0%} least certain GLM decisions are taken again with Kimi-K3's likelihoods" if second_look else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]

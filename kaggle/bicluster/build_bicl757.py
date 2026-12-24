@@ -37,6 +37,10 @@ READERS = {
     # OLMo-3.1 32B Instruct, the same way (kernel ntl-olmo-nf4, exp102): a plain decoder, so its copy is the base model
     # as AutoModel loads it; passages up to 448 tokens as for Gemma
     "bicl_olmo": ("cluster_olmo32b_v22clean_448_final", 0.1637, 0.9433, "olmo"),
+    # Qwen3-32B, from the team's earlier dataset stupidxie/ntl-v20-models (kernel ntl-qwen32-nf4). No weight or temperature
+    # of it is published: exp104 reads it on the fresh rows (0.756 alone, the best of the readers; the mix is flat from
+    # 0.2 to 0.4), and its best temperature there against the others' gives 0.98 on the published scale
+    "bicl_qwen32": ("cluster_qwen32b_v23_soup_final", 0.3000, 0.9800, "qwen32"),
 }
 # the first copy kernel (ntl-mistral-nf4, made public with the 0.769 notebook on 12-23) was deleted an hour later;
 # this is the same build as a second, private kernel (build_nf4.py mistral -p)
@@ -45,6 +49,8 @@ GEMMA_KERNEL = "omerfarukmerey/ntl-gemma-nf4"
 GEMMA_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True, "gpu0_layers": 26}
 OLMO_KERNEL = "omerfarukmerey/ntl-olmo-nf4"
 OLMO_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True}
+QWEN32_KERNEL = "omerfarukmerey/ntl-qwen32-nf4"
+QWEN32_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True}
 # The Gemini-Flash specialist of the same team (stupidxie/ntl-v20-models): published lam 0.25, temperature 1.2598,
 # rows with family mass >= 0.06.
 GEMFLASH = dict(ckpt="cluster_gemflash_phi4_soup3_v22_v18r_final", temp=1.2598, min_fam_mass=0.06,
@@ -66,7 +72,7 @@ def run_bicl(spec):
     import subprocess
 
     _t0 = float(os.environ.get("NTL_NB_T0", T0))
-    if (time.time() - _t0) / 3600 > a.bicl_latest_start_h:
+    if (time.time() - _t0) / 3600 > spec.get("latest_start_h", a.bicl_latest_start_h):
         log(f"BICL SKIPPED {spec['name']}: {(time.time() - _t0) / 3600:.2f} h since the notebook started")
         return
     log("bicl", spec["name"])
@@ -263,9 +269,67 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 '''
 
 
+# Time limits of the stages after the base ensemble (hours since the notebook started). The public line has none: a slow
+# session (mounts at 40 MB/s instead of 200) runs past 9 hours and scores nothing (#149, #150, #160, #163). Every stage
+# already keeps the last checked file when its worker fails, so stopping the worker is enough.
+WATCHDOG = r'''# Time limits: a slow session keeps the last checked file instead of running past the 9 hours.
+import os, signal, subprocess, sys, threading, time
+
+STAGE_LIMITS = [      # names in the command line, latest start, hard stop (hours since the notebook started)
+    (("v1_stage.py", "stream_author.py", "run_pipeline.py", "ntl-segrun"), 8.20, 8.55),
+    (("kimi_worker.py",), 7.90, 8.62),
+    (("clm_member.py", "duel_worker.py"), 8.72, 8.80),
+]
+
+
+def late_processes(limits, t0, seen, now=None):
+    """Processes of a stage that started too late or run past their stop: [(pid, stage, hours)]."""
+    now, out = time.time() if now is None else now, []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmd = fh.read().decode(errors="replace")
+        except OSError:
+            continue
+        if not cmd or int(pid) == os.getpid():
+            continue
+        for names, latest, stop in limits:
+            if any(n in cmd for n in names):
+                first = seen.setdefault((pid, cmd), now)
+                if (first - t0) / 3600 > latest or (now - t0) / 3600 > stop:
+                    out.append((int(pid), names[0], (now - t0) / 3600))
+    return out
+
+
+def watch(limits, t0, every=5.0, stop_event=None):
+    seen = {}
+    while not (stop_event and stop_event.is_set()):
+        try:
+            for pid, stage, h in late_processes(limits, t0, seen):
+                print(f"TIME LIMIT: stopping {stage} (pid {pid}) at {h:.2f} h", flush=True)
+                os.kill(pid, signal.SIGKILL)
+        except Exception as error:
+            print("time limits:", repr(error)[:160], flush=True)
+        time.sleep(every)
+
+
+if FAST_COMMIT:       # the commit run checks that a late worker is stopped and one in time is not
+    _ev, _t = threading.Event(), time.time()
+    _late, _fine = (subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", n]) for n in ("late_worker.py", "fine_worker.py"))
+    threading.Thread(target=watch, args=([(("late_worker.py",), 9.0, 2 / 3600), (("fine_worker.py",), 9.0, 9.0)], _t, 0.5, _ev), daemon=True).start()
+    _code = _late.wait(timeout=30)
+    assert _code == -signal.SIGKILL and _fine.poll() is None, (_code, _fine.poll())
+    _ev.set(); _fine.kill(); _fine.wait()
+    print("time limits: self-test ok", flush=True)
+else:
+    threading.Thread(target=watch, args=(STAGE_LIMITS, NB_T0), daemon=True).start()
+    print("time limits:", [(n[0], a, b) for n, a, b in STAGE_LIMITS], flush=True)
+'''
+
+
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -314,12 +378,23 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     assert set(weights or {}) <= set(readers)
     specs = SPECS.replace("__READERS__", repr(chosen)) \
         .replace("__GEMFLASH__", repr(dict(GEMFLASH, lam=gemflash)) if gemflash > 0 else "None")
-    big = [x for x in ("gemma", "olmo") if any(READERS[n][3] == x for n in readers)]
+    # max_k: passages of one prompt read together (4 in the checkpoints' metadata; artkoo's public A/B: 6 is +0.001-0.002)
+    if max_k:
+        a = '"w": w, "temp": t},\n'
+        assert specs.count(a) == 1
+        specs = specs.replace(a, f'"w": w, "temp": t, "max_k": {int(max_k)}}},\n')
+    if any(READERS[n][3] == "qwen32" for n in readers):
+        a, b = "_bases = {\n", '"ckpt": f"{_v24}/{c}/{c}"'
+        assert specs.count(a) == 1 and specs.count(b) == 1
+        specs = specs.replace(a, '_v20r = next(p for p in ("/kaggle/input/datasets/stupidxie/ntl-v20-models", "/kaggle/input/ntl-v20-models") if os.path.isdir(p))\n' + a) \
+            .replace(b, '"ckpt": f"{_v20r}/{c}" if b == "qwen32" else f"{_v24}/{c}/{c}"')
+    big = [x for x in ("gemma", "olmo", "qwen32") if any(READERS[n][3] == x for n in readers)]
     if big:             # only then: builds without these readers keep their cell text (and Gemma-only builds theirs)
         a = "BICL_SPECS = [\n"
         b = '         **({"quant_4bit": True} if b == "mistral" else {}))\n'
         assert specs.count(a) == 1 and specs.count(b) == 1
-        sp = {"gemma": dict(GEMMA_SPEC, **(gemma_spec or {})), "olmo": dict(OLMO_SPEC, **(olmo_spec or {}))}
+        sp = {"gemma": dict(GEMMA_SPEC, **(gemma_spec or {})), "olmo": dict(OLMO_SPEC, **(olmo_spec or {})),
+              "qwen32": dict(QWEN32_SPEC, **(qwen32_spec or {}))}
         specs = specs.replace(a, "import glob\n" + "".join(
             f'_bases["{x}"] = os.path.dirname(sorted(glob.glob("/kaggle/input/**/{x}-nf4/config.json", recursive=True))[0])\n'
             for x in big) + a) \
@@ -338,7 +413,19 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
                           for h in ("%%writefile bicl_reader.py\n", "%%writefile bicl_worker.py\n"))
     mounts = one(cells, "# File lists and sizes were checked against this set of 41 Kaggle inputs on CPU.")
     assert mounts < inf < run
-    for at, new in sorted([(run + 1, [code(smoke_cell)] if smoke else []), (inf, [code(reader), code(worker)]),
+    # glm: arguments of the GLM stage, e.g. {"--marg-w": "0.72", "--max-cover": "0.42"} (GLM_ALPHA is a config constant)
+    stage = one(cells, "if not FAST_COMMIT:\n    if V1_ENABLED and not FAST_COMMIT:")
+    for k, v in (glm or {}).items():
+        src = cells[stage]["source"]
+        if f'            "{k}",\n' in src:
+            i = src.index(f'            "{k}",\n')
+            old = src[i:src.index("\n", i + len(f'            "{k}",\n')) + 1]
+            assert src.count(old) == 1 and old.count("\n") == 2, old
+            cells[stage] = dict(cells[stage], source=src.replace(old, f'            "{k}",\n            "{v}",\n'))
+        else:
+            swap(cells, stage, '            "--max-cover",\n', f'            "{k}",\n            "{v}",\n            "--max-cover",\n')
+    after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
+    for at, new in sorted([(run + 1, after_run), (inf, [code(reader), code(worker)]),
                            (mounts + 1, [code(specs)])], reverse=True):
         cells[at:at] = new
     head = cells[0]
@@ -350,7 +437,9 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + (f", distinct authors per prompt group at {distinct}" if distinct > 0 else "")
         + (f", reader weights {weights}" if weights else "")
         + (f", without the members {sorted(drop)}" if drop else "")
-        + (f"; {config}" if config else "") + (f"; {args}" if args else "") + ". Private."))
+        + (f"; {config}" if config else "") + (f"; {args}" if args else "")
+        + (f"; up to {max_k} passages of a prompt read together" if max_k else "") + (f"; GLM stage {glm}" if glm else "")
+        + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
     out = dict(nb, cells=cells)
     m = meta(name, json.loads(META.read_text(encoding="utf-8")), True)
@@ -361,6 +450,9 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + [GEMMA_KERNEL]
     if any(READERS[n][3] == "olmo" for n in readers):
         m["kernel_sources"] = m["kernel_sources"] + [OLMO_KERNEL]
+    if any(READERS[n][3] == "qwen32" for n in readers):
+        m["kernel_sources"] = m["kernel_sources"] + [QWEN32_KERNEL]
+        m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v20-models"]
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
     d = HERE / name

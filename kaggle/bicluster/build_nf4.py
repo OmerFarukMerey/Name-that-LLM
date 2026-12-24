@@ -13,13 +13,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nlm"))
-from build_readereval import DOCKER, READERS  # noqa: E402
+from build_readereval import DOCKER, READERS, SEED, SOURCE  # noqa: E402
+from build_fresheval import FRESH  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 TEXT_OF_MULTIMODAL = {"gemma"}
 # the reader check on the copy runs with the settings a submission would use (OLMo-3.1 32B: passages up to 448 tokens,
 # so a cluster of four needs 1,900)
-CHECK_SPEC = {"olmo": {"max_cluster_tokens": 1900}}
+CHECK_SPEC = {"olmo": {"max_cluster_tokens": 1900}, "qwen32": {"max_cluster_tokens": 1900}}
 
 RUN = r'''import glob, json, os, shutil, subprocess, sys, time
 import numpy as np, pandas as pd, torch
@@ -349,8 +350,82 @@ _wd.cancel()
 '''
 
 
-def build(tag, suffix="", diag=False):
-    """suffix: a second kernel for the same copy (the first Mistral one was deleted on 2026-12-23: 'ntl-mistral-nf4-p').
+# exp104: the copy, then (from the model in memory) the train check and the fresh rows of ntl-fresheval-s3, whose members'
+# terms are saved: what the reader adds to the mix is then an offline question. A failed reading does not lose the copy.
+RUN_FRESH = r'''import gc, glob, json, os, shutil, sys, threading, time, traceback
+import numpy as np, pandas as pd, torch
+import bicl_reader
+NAME, CKPT, FIND, OUT = "__NAME__", "__CKPT__", "__FIND__", "/kaggle/working/__TAG__-nf4"
+t0 = time.time()
+log = lambda *a: print(f"[{time.time() - t0:6.0f}s]", *a, flush=True)
+_wd = threading.Timer(__LIMIT__, lambda: (print("WATCHDOG: time limit, stopping", flush=True), os._exit(1)))
+_wd.daemon = True
+_wd.start()
+src = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if FIND in p)[0])
+log("base", src)
+root = lambda d: next((p for p in (f"/kaggle/input/datasets/stupidxie/{d}", f"/kaggle/input/{d}") if os.path.isdir(p)), "")
+ck = next(p for p in (f"{root('ntl-v24-assets')}/{CKPT}/{CKPT}", f"{root('ntl-v20-models')}/{CKPT}") if os.path.isfile(p + "/meta.json"))
+assert all(os.path.isfile(f"{ck}/{f}") for f in ("heads.safetensors", "adapter/adapter_model.safetensors")), ck
+times = {}
+t = time.time()
+base = bicl_reader.fast_copy(src, "/tmp/__TAG__-base", log, threads=12)
+times["copy_s"] = time.time() - t; t = time.time()
+model = bicl_reader.load_model_4bit(base, log)
+times["quantise_s"] = time.time() - t; t = time.time()
+model.save_pretrained(OUT, safe_serialization=True, max_shard_size="4GB")
+for f in os.listdir(base):
+    if f.startswith(("tokenizer", "special_tokens", "tekken", "added_tokens", "vocab", "merges", "chat_template")):
+        shutil.copy(os.path.join(base, f), os.path.join(OUT, f))
+shutil.rmtree(base, ignore_errors=True)
+size = sum(os.path.getsize(os.path.join(OUT, f)) for f in os.listdir(OUT))
+assert "quantization_config" in json.load(open(os.path.join(OUT, "config.json")))
+times["save_s"] = time.time() - t
+log("saved", sorted(os.listdir(OUT)), f"{size / 2**30:.2f} GiB", {k: round(v) for k, v in times.items()})
+
+rep = dict(times=times, gib=size / 2**30)
+try:
+    comp = next(p for p in ("/kaggle/input/competitions/name-that-llm", "/kaggle/input/name-that-llm") if os.path.isfile(p + "/train.csv"))
+    tr = pd.read_csv(comp + "/train.csv", dtype={"id": str})
+    labels = sorted(tr.model.unique())
+    ix = {l: i for i, l in enumerate(labels)}
+    tr = tr[tr.prompt_id.isin(sorted(tr.prompt_id.unique())[:__PROMPTS__])].reset_index(drop=True)
+    cfg = json.load(open(ck + "/meta.json"))["cfg"]
+    n = bicl_reader.attach_lora(model, ck + "/adapter/adapter_model.safetensors", cfg["alpha"] / cfg["r"])
+    log("LoRA pairs", n, "| read layers", cfg["layers"], "| max_pass_len", cfg["max_pass_len"])
+    spec = dict(name=NAME, path=OUT, ckpt=ck, quant_4bit=True, labels=labels, **json.loads('__SPEC__'))
+    f = lambda z, y: (float((z.argmax(1) == y).mean()), float(-z[np.arange(len(y)), y].mean()))
+    y = tr.model.map(ix).to_numpy()
+    r = bicl_reader.predict(spec, tr.text.fillna("").astype(str).tolist(), np.unique(tr.prompt_id, return_inverse=True)[1], log, model=model)
+    first3 = tr.prompt_id.isin(sorted(tr.prompt_id.unique())[:3]).to_numpy()
+    rep["train"] = dict(plain=f(r["plain"], y), twin=f(bicl_reader.lsm(r["plain"] + 0.15 * r["cent"]), y), first3=float((r["plain"].argmax(1) == y)[first3].mean()), rows=len(y))
+    log("TRAIN CHECK (accuracy, nll)", json.dumps(rep["train"]))
+    np.savez("/kaggle/working/nf4_check.npz", ids=tr.id.values.astype("U"), plain=r["plain"], cent=r["cent"])
+    terms = next(p for p in glob.glob("/kaggle/input/**/terms.npz", recursive=True) if "fresheval" in p)
+    z = np.load(terms, allow_pickle=False)
+    te = pd.read_csv("/kaggle/temp/freshdata/test.csv", dtype={"id": str})
+    truth = pd.read_csv("/kaggle/working/fresh_truth.csv", dtype={"id": str})
+    ref = pd.read_csv(os.path.join(os.path.dirname(terms), "fresh_truth.csv"), dtype={"id": str})
+    assert z["ids"].astype(str).tolist() == te.id.tolist() == truth.id.tolist()
+    assert ref[["id", "prompt_id", "model"]].equals(truth[["id", "prompt_id", "model"]]), "the fresh rows differ from the earlier run"
+    assert z["labels"].astype(str).tolist() == labels
+    yf = truth.model.map(ix).to_numpy()
+    r = bicl_reader.predict(spec, te.text.fillna("").astype(str).tolist(), z["groups"], log, model=model)
+    np.savez(f"/kaggle/working/{NAME}.npz", ids=te.id.values.astype("U"), plain=r["plain"], cent=r["cent"], multi=r["multi"], seconds=r["seconds"])
+    ba = lambda p: float(np.mean([(p[yf == c] == c).mean() for c in sorted(set(yf.tolist()))]))
+    rep["fresh"] = dict(plain=ba(r["plain"].argmax(1)), twin=ba((r["plain"] + 0.15 * r["cent"]).argmax(1)), rows=len(yf), seconds=float(r["seconds"]))
+    log("FRESH ROWS (balanced accuracy over 12 classes)", json.dumps(rep["fresh"]))
+except Exception:
+    log("READING FAILED; the copy is saved")
+    traceback.print_exc()
+rep["peak"] = [round(torch.cuda.max_memory_allocated(i) / 2**30, 2) for i in range(torch.cuda.device_count())]
+json.dump(rep, open("/kaggle/working/nf4_report.json", "w"), indent=1)
+log("REPORT", json.dumps(rep))
+_wd.cancel()
+'''
+
+
+def build(tag, suffix="", diag=False, fresh=False):
+    """fresh: RUN_FRESH. suffix: a second kernel for the same copy (the first Mistral one was deleted on 2026-12-23: 'ntl-mistral-nf4-p').
     diag: the copy with the diagnostic readings of RUN_DIAG instead of the pass / fail check."""
     name_, ckpt, model, find, _ = READERS[tag]
     name = f"ntl-{tag}-nf4{suffix}"
@@ -360,7 +435,9 @@ def build(tag, suffix="", diag=False):
               "reader on it. Private."},
              code("%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")),
              code("%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")),
-             code((RUN_DIAG if diag else RUN_TEXT if tag in TEXT_OF_MULTIMODAL else RUN)
+             *([code(FRESH.replace("__SEED__", str(SEED)))] if fresh else []),
+             code((RUN_FRESH if fresh else RUN_DIAG if diag else RUN_TEXT if tag in TEXT_OF_MULTIMODAL else RUN)
+                  .replace("__LIMIT__", "3300").replace("__PROMPTS__", "8")
                   .replace("__NAME__", name_).replace("__CKPT__", ckpt).replace("__FIND__", find).replace("__TAG__", tag)
                   .replace("__SPEC__", json.dumps(CHECK_SPEC.get(tag, {}))))]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
@@ -370,8 +447,9 @@ def build(tag, suffix="", diag=False):
     (out / f"{name}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
     meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python",
             "kernel_type": "notebook", "is_private": True, "enable_gpu": True, "enable_tpu": False, "enable_internet": False,
-            "dataset_sources": ["stupidxie/ntl-v24-assets", "lightningv08/ntl-olmo2-native24-final-inference-assets"],
-            "competition_sources": ["name-that-llm"], "kernel_sources": [], "model_sources": [model],
+            "dataset_sources": ["stupidxie/ntl-v20-models" if tag == "qwen32" else "stupidxie/ntl-v24-assets",
+                                "lightningv08/ntl-olmo2-native24-final-inference-assets"] + (["kirderf/ntl-proxy-gens"] if fresh else []),
+            "competition_sources": ["name-that-llm"], "kernel_sources": [SOURCE] if fresh else [], "model_sources": [model],
             "docker_image": DOCKER, "machine_shape": "NvidiaTeslaT4", "keywords": []}
     (out / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"built {name}: {len(cells)} cells")
@@ -379,4 +457,4 @@ def build(tag, suffix="", diag=False):
 
 if __name__ == "__main__":
     build(sys.argv[1] if len(sys.argv) > 1 else "mistral", sys.argv[2] if len(sys.argv) > 2 else "",
-          diag=len(sys.argv) > 3 and sys.argv[3] == "diag")
+          diag=len(sys.argv) > 3 and sys.argv[3] == "diag", fresh=len(sys.argv) > 3 and sys.argv[3] == "fresh")

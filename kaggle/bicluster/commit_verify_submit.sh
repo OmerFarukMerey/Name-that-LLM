@@ -38,7 +38,11 @@ MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-m4-n20-p55 "$M3 + a fourth reader, Gemma-4 31B (NF4 text-only copy, weight 0.265), native q8 share 0.20, Phi-4 / Qwen3-14B 55 / 45"
      ntl-bicl-m5-n00-p55 "$M4, Phi-4 / Qwen3-14B 55 / 45, + a fifth reader: OLMo-3.1 32B (NF4 copy, published weight 0.164)"
      ntl-bicl-m5-n00 "$M4 + the OLMo-3.1 32B reader, with the published Phi-4 / Qwen3-14B weights (0.118 / 0.154): the team's five-reader weights"
-     ntl-bicl-m4-n00 "$M4 with the published Phi-4 / Qwen3-14B weights (0.118 / 0.154) instead of 55 / 45")
+     ntl-bicl-m4-n00 "$M4 with the published Phi-4 / Qwen3-14B weights (0.118 / 0.154) instead of 55 / 45"
+     ntl-bicl-m5q-k6 "$M4, Phi-4 / Qwen3-14B 55 / 45, + a fifth reader: Qwen3-32B (NF4 copy, weight 0.30); up to 6 passages of a prompt read together; time limits on the later stages"
+     ntl-bicl-m6q-k6 "as ntl-bicl-m5q-k6 + a sixth reader: OLMo-3.1 32B (weight 0.164)"
+     ntl-bicl-m5q-k6-s80 "as ntl-bicl-m5q-k6, readers' share of the base blend 0.8 (was 0.7)"
+     ntl-bicl-m5q-k6-g72 "as ntl-bicl-m5q-k6, GLM stage with the reader team's own weights (hybrid alpha 0.60, marginal weight 0.72, cover 0.42; were 0.55 / 1.2 / 0.40)")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
 st() { for i in 1 2 3 4 5; do s=$(kt kernels status omerfarukmerey/$1 | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }

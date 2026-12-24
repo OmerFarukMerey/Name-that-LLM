@@ -40,6 +40,11 @@ def _make(root, kind):
                           num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=512, sliding_window=4096,
                           pad_token_id=0, eos_token_id=1)
         Olmo3Model(cfg).save_pretrained(base)
+    elif kind == "qwen3":
+        from transformers import Qwen3Config, Qwen3Model
+
+        Qwen3Model(Qwen3Config(vocab_size=len(vocab), hidden_size=D, intermediate_size=64, num_hidden_layers=NL,
+                               num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=512)).save_pretrained(base)
     else:
         cfg = MistralConfig(vocab_size=len(vocab), hidden_size=D, intermediate_size=64, num_hidden_layers=NL,
                             num_attention_heads=4, num_key_value_heads=2, head_dim=8, max_position_embeddings=512)

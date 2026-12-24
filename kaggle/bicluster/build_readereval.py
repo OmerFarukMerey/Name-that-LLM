@@ -25,6 +25,8 @@ READERS = {
     "gemma": ("bicl_gemma", "cluster_gemma4_31b_soup3_v21r_final", "google/gemma-4/Transformers/gemma-4-31b/1", "gemma-4-31b", True),
     "olmo": ("bicl_olmo", "cluster_olmo32b_v22clean_448_final",
              "esthermaria/olmo-3-1-32b-instruct/Transformers/32b-instruct-bf16/1", "32b-instruct-bf16", True),
+    # exp104: a sixth 18-class reader, in the team's earlier dataset stupidxie/ntl-v20-models (no weight published)
+    "qwen32": ("bicl_qwen32", "cluster_qwen32b_v23_soup_final", "qwen-lm/qwen-3/Transformers/32b/1", "/32b/", True),
 }
 # the two readers of the submissions again, with the passages of each cluster in reverse order (a second reading)
 READERS.update({

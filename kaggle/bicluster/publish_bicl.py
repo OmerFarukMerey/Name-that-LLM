@@ -35,6 +35,8 @@ U = dict(
     gemma="https://www.kaggle.com/models/google/gemma-4",
     dennis="https://www.kaggle.com/code/dennis6886/name-that-llm-glm-review-and-sibling-odds",
     artkoo="https://www.kaggle.com/code/artkoo/0-770-bi-cluster-readers-improved-groups-of-6",
+    nf4m="https://www.kaggle.com/datasets/chesteryuan/mistral-small-24b-base-2501-nf4",
+    nf4g="https://www.kaggle.com/models/naotaka1128/ntl-gemma4-31b-text-nf4",
 )
 text = lambda c: c["source"] if isinstance(c["source"], str) else "".join(c["source"])
 
@@ -340,8 +342,8 @@ of the five read the test set: Phi-4, Qwen3-14B, Mistral-Small-24B and, new, **G
 dropping the native-q8 step, about an hour of work that no longer helped once the readers were in.
 
 > **Two inputs are not public.** The 4-bit copies of the Mistral and Gemma bases are outputs of two private notebooks of
-> ours, so a fork of this page does not run as it is. They contain nothing but public models in NF4: section 7 says how
-> to make your own copies, and the code picks them up without a change.
+> ours, so a fork of this page does not run as it is. They contain nothing but public models in NF4. Section 7 links
+> public copies made by others and says how to make your own.
 
 ## 1. What changed from the 0.769 notebook
 
@@ -426,8 +428,10 @@ was free to spend.
 
 ## 7. Running it
 
-1. **Make the two model copies** (once, 35 to 45 minutes each on T4 ×2). Load
-   [Mistral-Small-24B-Base-2501]({U['mistral']}) and [Gemma-4 31B]({U['gemma']}) with bitsandbytes in NF4 (fp16 compute,
+1. **Get the two model copies.** Either attach public ones, [chesteryuan's Mistral]({U['nf4m']}) and
+   [naotaka1128's Gemma-4 text model]({U['nf4g']}), and point the `_bases["mistral"]` and `_bases["gemma"]` lines at
+   their folders. They use double quantisation, ours do not, and we have not scored with them. Or make your own (once,
+   35 to 45 minutes each on T4 ×2): load [Mistral-Small-24B-Base-2501]({U['mistral']}) and [Gemma-4 31B]({U['gemma']}) with bitsandbytes in NF4 (fp16 compute,
    no double quantisation) and `save_pretrained` them to folders named `mistral-nf4` and `gemma-nf4`, with the tokenizer
    files next to the weights. For Gemma, save only the `language_model` part, with the quantisation settings kept in its
    `config.json`. Any notebook output or dataset will do: the cell after the input checks looks for

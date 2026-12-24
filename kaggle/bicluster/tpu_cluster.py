@@ -1,0 +1,495 @@
+"""exp106: training a Bi-Cluster reader on Kaggle's free TPU v5e-8 (JAX), from one of the published readers.
+
+A Bi-Cluster reader (see bicl_reader.py) reads the answers to one prompt together: header + per passage open ids, tokens,
+close ids; no causal mask inside a cluster; the state at every passage's <eos> and the mean state over its tokens at eight
+depths, each through a LayerNorm, times block_scale; a plain head, and a centred head on the vector minus its cluster mean.
+This module is the same forward in JAX with a trainable LoRA and heads, tensor-parallel over the 8 chips:
+
+- frozen base in bf16, column-parallel q / k / v / gate / up, row-parallel o / down, the residual stream sharded on the
+  hidden dimension between layers, one remat per layer, one scan per read depth;
+- LoRA and heads kept in fp32 (bf16 where the forward reads them), AdamW, label smoothing, plain + 0.5 centred loss;
+- fixed batch shape (rows x length), clusters packed into rows with a block mask, positions restarting per cluster.
+
+Output: checkpoints in the published layout (meta.json, heads.safetensors, adapter/adapter_model.safetensors), which
+bicl_reader.py reads as they are. tests/test_tpu_cluster.py compares this forward with bicl_reader.py on tiny models.
+"""
+import json
+import math
+import os
+import struct
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
+
+T0 = time.time()
+MODS = ("q", "k", "v", "o", "gate", "up", "down")
+HF = {"q": "self_attn.q_proj", "k": "self_attn.k_proj", "v": "self_attn.v_proj", "o": "self_attn.o_proj",
+      "gate": "mlp.gate_proj", "up": "mlp.up_proj", "down": "mlp.down_proj"}
+ROW_PARALLEL = ("o", "down")
+bf16 = jnp.bfloat16
+
+
+def log(*a):
+    print(f"[{time.time() - T0:7.0f}s]", *a, flush=True)
+
+
+# ------------------------------------------------------------------------------------------------ safetensors on a mount
+class Shards:
+    """Read-only view of a folder of safetensors files (bf16 included), with a parallel read-ahead into the page cache."""
+
+    TYPES = {"BF16": np.dtype(jnp.bfloat16), "F16": np.dtype("<f2"), "F32": np.dtype("<f4")}
+
+    def __init__(self, folder, files=None):
+        self.where, self.files = {}, []
+        for f in sorted(files or os.listdir(folder)):
+            if not f.endswith(".safetensors") or f.startswith("consolidated"):
+                continue
+            p = os.path.join(folder, f)
+            with open(p, "rb") as fh:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                head = json.loads(fh.read(n))
+            self.files.append(p)
+            for k, v in head.items():
+                if k != "__metadata__":
+                    a, b = v["data_offsets"]
+                    self.where[k] = (p, 8 + n + a, b - a, v["dtype"], tuple(v["shape"]))
+
+    def keys(self):
+        return self.where.keys()
+
+    def get(self, name):
+        p, off, size, dt, shape = self.where[name]
+        with open(p, "rb") as fh:
+            fh.seek(off)
+            return np.frombuffer(fh.read(size), dtype=self.TYPES[dt]).reshape(shape)
+
+    def read_ahead(self, threads=32, chunk=128 << 20):
+        jobs = [(p, o) for p in self.files for o in range(0, os.path.getsize(p), chunk)]
+        done, t = [0], time.time()
+
+        def one(job):
+            with open(job[0], "rb", buffering=0) as fh:
+                fh.seek(job[1])
+                left = chunk
+                while left > 0:
+                    b = fh.read(min(left, 16 << 20))
+                    if not b:
+                        break
+                    left -= len(b)
+                    done[0] += len(b)
+
+        with ThreadPoolExecutor(threads) as ex:
+            list(ex.map(one, jobs))
+        log(f"read ahead {done[0] / 2**30:.1f} GiB in {time.time() - t:.0f} s ({done[0] / 1e6 / max(time.time() - t, 1e-6):.0f} MB/s)")
+
+
+# ------------------------------------------------------------------------------------------------------------ the model
+class Arch:
+    def __init__(self, base, read_layers):
+        c = json.load(open(os.path.join(base, "config.json")))
+        assert c["model_type"] in ("mistral", "qwen3"), c["model_type"]
+        self.D, self.NL = c["hidden_size"], c["num_hidden_layers"]
+        self.H, self.K = c["num_attention_heads"], c["num_key_value_heads"]
+        self.hd = c.get("head_dim") or self.D // self.H
+        self.F, self.V = c["intermediate_size"], c["vocab_size"]
+        self.eps = c["rms_norm_eps"]
+        self.theta = float(c.get("rope_theta") or (c.get("rope_parameters") or c.get("rope_scaling") or {}).get("rope_theta"))
+        self.qk_norm = c["model_type"] == "qwen3"
+        self.read = list(read_layers)
+        assert self.read[-1] == self.NL and self.read == sorted(self.read)
+        self.groups = list(zip([0] + self.read[:-1], self.read))        # layers [a, b) end at read depth b
+
+    def shape(self, m):
+        q, k = self.H * self.hd, self.K * self.hd
+        return {"q": (q, self.D), "k": (k, self.D), "v": (k, self.D), "o": (self.D, q),
+                "gate": (self.F, self.D), "up": (self.F, self.D), "down": (self.D, self.F)}[m]
+
+
+def spec_w(m):          # stacked weights (n, out, in)
+    return P(None, None, "m") if m in ROW_PARALLEL else P(None, "m", None)
+
+
+def spec_ab(m):         # LoRA A (n, r, in), B (n, out, r)
+    return (P(None, None, "m"), P()) if m in ROW_PARALLEL else (P(), P(None, "m", None))
+
+
+def load_base(shards, arch, mesh, dtype=bf16):
+    pre = "model." if any(k.startswith("model.layers.0.") for k in shards.keys()) else ""
+    put = lambda x, s: jax.device_put(x, NamedSharding(mesh, s))
+    cast = lambda x: x if x.dtype == np.dtype(dtype) else x.astype(np.dtype(dtype))
+    base = {"embed": put(cast(shards.get(pre + "embed_tokens.weight")), P(None, "m")),
+            "norm": put(shards.get(pre + "norm.weight").astype(np.float32), P()), "groups": []}
+    for a, b in arch.groups:
+        g = {}
+        for m in MODS:
+            with ThreadPoolExecutor(8) as ex:
+                part = list(ex.map(lambda i: cast(shards.get(f"{pre}layers.{i}.{HF[m]}.weight")), range(a, b)))
+            assert part[0].shape == arch.shape(m), (m, part[0].shape, arch.shape(m))
+            g[m] = put(np.stack(part), spec_w(m))
+            del part
+        for k, n in (("ln1", "input_layernorm"), ("ln2", "post_attention_layernorm")):
+            g[k] = put(np.stack([shards.get(f"{pre}layers.{i}.{n}.weight").astype(np.float32) for i in range(a, b)]), P())
+        if arch.qk_norm:
+            for k, n in (("qn", "q_norm"), ("kn", "k_norm")):
+                g[k] = put(np.stack([shards.get(f"{pre}layers.{i}.self_attn.{n}.weight").astype(np.float32) for i in range(a, b)]), P())
+        base["groups"].append(g)
+    return base
+
+
+def load_trainable(ckpt, arch, mesh):
+    """The LoRA and heads of a published checkpoint, in fp32."""
+    ad = Shards(os.path.join(ckpt, "adapter"))
+    names = {k.replace("base_model.model.", "", 1).replace("model.layers.", "layers."): k for k in ad.keys()}
+    f32 = lambda n: ad.get(names[n]).astype(np.float32)
+    put = lambda x, s: jax.device_put(x, NamedSharding(mesh, s))
+    lora = []
+    for a, b in arch.groups:
+        g = {}
+        for m in MODS:
+            sa, sb = spec_ab(m)
+            g[m] = {"A": put(np.stack([f32(f"layers.{i}.{HF[m]}.lora_A.weight") for i in range(a, b)]), sa),
+                    "B": put(np.stack([f32(f"layers.{i}.{HF[m]}.lora_B.weight") for i in range(a, b)]), sb)}
+        lora.append(g)
+    h = Shards(ckpt)
+    n = len(arch.read)
+    st = lambda kind, what: np.stack([h.get(f"{kind}_norms.{i}.{what}").astype(np.float32) for i in range(n)])
+    heads = {"nw": np.concatenate([st("eos", "weight"), st("mean", "weight")]), "nb": np.concatenate([st("eos", "bias"), st("mean", "bias")]),
+             "pw": h.get("plain.weight").astype(np.float32), "pb": h.get("plain.bias").astype(np.float32),
+             "cw": h.get("centered.weight").astype(np.float32), "cb": h.get("centered.bias").astype(np.float32)}
+    return {"lora": lora, "heads": {k: put(v, P()) for k, v in heads.items()}}
+
+
+def rms(x, w, eps):
+    y = x.astype(jnp.float32)
+    return y * jax.lax.rsqrt(jnp.mean(y * y, -1, keepdims=True) + eps) * w
+
+
+def forward(base, train, batch, arch, scale, block_scale, dtype=bf16):
+    """Pooled features Z (slots, 2 * depths * D) in fp32: the <eos> blocks, then the mean blocks."""
+    ids, pos, seg = batch["ids"], batch["pos"], batch["seg"]
+    B, L = ids.shape
+    inv = 1.0 / (arch.theta ** (jnp.arange(0, arch.hd, 2, dtype=jnp.float32) / arch.hd))
+    ang = pos[..., None].astype(jnp.float32) * inv
+    cos, sin = jnp.cos(ang)[:, :, None, :], jnp.sin(ang)[:, :, None, :]
+    mask = (seg[:, None, :] == seg[:, :, None])[:, None, None]               # (B, 1, 1, L, L)
+    shard = lambda x: jax.lax.with_sharding_constraint(x, P(None, None, "m"))
+
+    def dense(x, w, ab):
+        y = jnp.einsum("bli,oi->blo", x, w)
+        z = jnp.einsum("bli,ri->blr", x, ab["A"].astype(dtype))
+        return y + scale * jnp.einsum("blr,or->blo", z, ab["B"].astype(dtype))
+
+    def rope(x):
+        x1, x2 = jnp.split(x.astype(jnp.float32), 2, -1)
+        return jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1).astype(dtype)
+
+    def layer(x, pl):
+        p, l = pl
+        h = rms(x, p["ln1"], arch.eps).astype(dtype)
+        q = dense(h, p["q"], l["q"]).reshape(B, L, arch.H, arch.hd)
+        k = dense(h, p["k"], l["k"]).reshape(B, L, arch.K, arch.hd)
+        v = dense(h, p["v"], l["v"]).reshape(B, L, arch.K, arch.hd)
+        if arch.qk_norm:
+            q, k = rms(q, p["qn"], arch.eps).astype(dtype), rms(k, p["kn"], arch.eps).astype(dtype)
+        q, k = rope(q).reshape(B, L, arch.K, arch.H // arch.K, arch.hd), rope(k)
+        s = jnp.einsum("bqkgd,bskd->bkgqs", q, k).astype(jnp.float32) / math.sqrt(arch.hd)
+        s = jax.nn.softmax(jnp.where(mask, s, -1e30), -1).astype(dtype)
+        o = jnp.einsum("bkgqs,bskd->bqkgd", s, v).reshape(B, L, arch.H * arch.hd)
+        x = shard(x + dense(o, p["o"], l["o"]))
+        h = rms(x, p["ln2"], arch.eps).astype(dtype)
+        h = jax.nn.silu(dense(h, p["gate"], l["gate"])) * dense(h, p["up"], l["up"])
+        return shard(x + dense(h, p["down"], l["down"])), None
+
+    step = jax.checkpoint(layer, prevent_cse=False)
+    x = shard(base["embed"][ids].astype(dtype))
+    slots = batch["row"].shape[0]
+    eos, mean = [], []
+    for j, (g, l) in enumerate(zip(base["groups"], train["lora"])):
+        x, _ = jax.lax.scan(step, x, (g, l))
+        h = rms(x, base["norm"], arch.eps) if j == len(base["groups"]) - 1 else x.astype(jnp.float32)
+        eos.append(h[batch["row"], batch["eos"]])
+        tot = jax.ops.segment_sum(h.reshape(B * L, -1), batch["pid"].reshape(-1), num_segments=slots + 1)[1:]
+        mean.append(tot / batch["cnt"][:, None])
+    z = jnp.stack(eos + mean, 1)                                              # (slots, 2 * depths, D)
+    mu = z.mean(-1, keepdims=True)
+    z = (z - mu) * jax.lax.rsqrt(((z - mu) ** 2).mean(-1, keepdims=True) + 1e-5) * train["heads"]["nw"] + train["heads"]["nb"]
+    return z.reshape(slots, -1) * block_scale
+
+
+def heads_out(train, Z, batch, bessel, drop=0.0, rng=None):
+    """Plain and centred logits; the centred ones are meaningful for clusters of 2+ (batch['size'] >= 2)."""
+    h, slots = train["heads"], Z.shape[0]
+    real = (batch["y"] >= 0)[:, None].astype(jnp.float32)
+    c = jax.ops.segment_sum(Z * real, batch["cid"], num_segments=slots) / jnp.maximum(
+        jax.ops.segment_sum(real, batch["cid"], num_segments=slots), 1.0)
+    k = batch["size"][:, None].astype(jnp.float32)
+    C = jnp.where(k >= 2, (Z - c[batch["cid"]]) * (jnp.sqrt(k / jnp.maximum(k - 1, 1.0)) if bessel else 1.0), 0.0)
+    if drop > 0:
+        r1, r2 = jax.random.split(rng)
+        Z = Z * jax.random.bernoulli(r1, 1 - drop, Z.shape) / (1 - drop)
+        C = C * jax.random.bernoulli(r2, 1 - drop, C.shape) / (1 - drop)
+    return Z @ h["pw"].T + h["pb"], C @ h["cw"].T + h["cb"]
+
+
+# ------------------------------------------------------------------------------------------------------------- batches
+def make_clusters(groups, n_tok, max_k=4, max_tokens=1400, overhead=12):
+    """bicl_reader.make_clusters: every prompt group in clusters of at most max_k passages and max_tokens tokens."""
+    out, order = [], np.argsort(groups, kind="stable")
+    g = np.asarray(groups)[order]
+    start = 0
+    for end in list(np.flatnonzero(np.diff(g)) + 1) + [len(order)]:
+        idx = order[start:end].tolist()
+        start = end
+        parts = max(1, -(-len(idx) // max_k))
+        for part in ([idx[i::parts] for i in range(parts)] if parts > 1 else [idx]):
+            cur, tok = [], 0
+            for i in sorted(part):
+                t = n_tok[i] + overhead
+                if cur and tok + t > max_tokens:
+                    out.append(cur)
+                    cur, tok = [], 0
+                cur.append(i)
+                tok += t
+            if cur:
+                out.append(cur)
+    return out
+
+
+class Packer:
+    """Clusters -> batches of a fixed shape (rows x length, slots passages)."""
+
+    def __init__(self, cfg, rows, length, slots, pad=0):
+        self.cfg, self.B, self.L, self.S, self.pad = cfg, rows, length, slots, pad
+        self.over = max(len(o) for o in cfg["open_ids_list"]) + len(cfg["close_ids"])
+        self.head = len(cfg["header_ids"])
+
+    def cost(self, n_tok, cl):
+        return self.head + sum(n_tok[i] + self.over for i in cl)
+
+    def batches(self, clusters, n_tok, window=600):
+        """First-fit into rows inside a window of clusters; yields lists of rows, each a list of clusters."""
+        for s in range(0, len(clusters), window):
+            todo = sorted(clusters[s:s + window], key=lambda c: -self.cost(n_tok, c))
+            rows = []           # [free tokens, passages, clusters]
+            for c in todo:
+                need = self.cost(n_tok, c)
+                assert need <= self.L, (need, self.L)
+                r = next((r for r in rows if r[0] >= need), None)
+                if r is None:
+                    r = [self.L, 0, []]
+                    rows.append(r)
+                r[0] -= need
+                r[1] += len(c)
+                r[2].append(c)
+            rng = np.random.default_rng(s)
+            rows = [rows[i] for i in rng.permutation(len(rows))]
+            cur, used = [], 0
+            for r in rows:
+                if len(cur) == self.B or used + r[1] > self.S:
+                    yield cur
+                    cur, used = [], 0
+                cur.append(r[2])
+                used += r[1]
+            if cur:
+                yield cur
+
+    def build(self, rows, toks, y=None, w=None):
+        """-> batch arrays and, per used slot, the passage index."""
+        B, L, S, c = self.B, self.L, self.S, self.cfg
+        b = dict(ids=np.full((B, L), self.pad, np.int32), pos=np.zeros((B, L), np.int32), seg=np.zeros((B, L), np.int32),
+                 pid=np.zeros((B, L), np.int32), row=np.zeros(S, np.int32), eos=np.zeros(S, np.int32), cnt=np.ones(S, np.float32),
+                 cid=np.full(S, S - 1, np.int32), size=np.zeros(S, np.int32), y=np.full(S, -1, np.int32), w=np.zeros(S, np.float32))
+        which, s, n_cl = [], 0, 0
+        for r, clusters in enumerate(rows):
+            at = 0
+            for j, cl in enumerate(clusters):
+                ids, start = list(c["header_ids"]), at
+                for m, i in enumerate(cl):
+                    ids += c["open_ids_list"][m]
+                    a = start + len(ids)
+                    ids += list(toks[i])
+                    e = start + len(ids)
+                    ids += c["close_ids"]
+                    b["pid"][r, a:e] = s + 1
+                    b["row"][s], b["eos"][s], b["cnt"][s] = r, start + len(ids) - 1, max(1, e - a)
+                    b["cid"][s], b["size"][s] = n_cl, len(cl)
+                    b["y"][s] = 0 if y is None else y[i]
+                    b["w"][s] = 1.0 if w is None else w[i]
+                    which.append(i)
+                    s += 1
+                at = start + len(ids)
+                b["ids"][r, start:at], b["pos"][r, start:at], b["seg"][r, start:at] = ids, np.arange(len(ids)), j + 1
+                n_cl += 1
+        assert s <= S and n_cl <= S
+        return b, np.asarray(which)
+
+
+def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.27, 0.19, 0.06, 0.06), impostor=0.05, n_all=None):
+    """One pass over the passages: every prompt's answers in random clusters of 1-6, one answer per model in a cluster
+    where the prompt allows it; with probability `impostor` one member of a cluster is swapped for a random passage."""
+    out = []
+    limit = packer.L - packer.head
+    for rows in group_rows:
+        left = [int(i) for i in rng.permutation(rows)]
+        while left:
+            k = 1 + int(rng.choice(len(p_k), p=p_k)) if len(left) > 1 else 1
+            cur, used, tok, skipped = [], set(), 0, []
+            for i in left:
+                t = n_tok[i] + packer.over
+                if len(cur) < k and model[i] not in used and tok + t <= limit:
+                    cur.append(i)
+                    used.add(model[i])
+                    tok += t
+                else:
+                    skipped.append(i)
+            left = skipped
+            out.append(cur)
+    if impostor > 0 and n_all is not None:
+        for c in out:
+            if len(c) >= 2 and rng.random() < impostor:
+                j, i = int(rng.integers(len(c))), int(rng.integers(n_all))
+                if packer.cost(n_tok, c) - n_tok[c[j]] + n_tok[i] <= packer.L and i not in c:
+                    c[j] = i
+    return [out[i] for i in rng.permutation(len(out))]
+
+
+# ------------------------------------------------------------------------------------------------------------ training
+def make_steps(arch, mesh, scale, block_scale, bessel, hp, dtype=bf16):
+    """hp: dropout, smoothing, center_w, wd, clip, ema -> (train_step, eval_step), jitted."""
+
+    def loss_fn(train, base, batch, rng):
+        Z = forward(base, train, batch, arch, scale, block_scale, dtype)
+        lp, lc = heads_out(train, Z, batch, bessel, hp["dropout"], rng)
+        y, w = jnp.maximum(batch["y"], 0), batch["w"]
+
+        def ce(l):
+            l = jax.nn.log_softmax(l, -1)
+            return -((1 - hp["smoothing"]) * jnp.take_along_axis(l, y[:, None], 1)[:, 0] + hp["smoothing"] * l.mean(-1))
+
+        many = (batch["size"] >= 2).astype(jnp.float32)
+        den = jnp.maximum(w.sum(), 1e-6)
+        total = (w * (ce(lp) + hp["center_w"] * many * ce(lc))).sum() / den
+        ok = (lp.argmax(-1) == y).astype(jnp.float32)
+        return total, dict(plain=(w * ce(lp)).sum() / den, acc=(ok * (w > 0)).sum() / jnp.maximum((w > 0).sum(), 1))
+
+    def train_step(state, base, batch, rng, lr, head_lr, ema):
+        (loss, aux), g = jax.value_and_grad(loss_fn, has_aux=True)(state["p"], base, batch, rng)
+        norm = jnp.sqrt(sum(jnp.sum(x * x) for x in jax.tree.leaves(g)))
+        good = jnp.isfinite(norm) & jnp.isfinite(loss)
+        g = jax.tree.map(lambda x: jnp.where(good, x * jnp.minimum(1.0, hp["clip"] / (norm + 1e-6)), 0.0), g)
+        t = state["t"] + good.astype(jnp.int32)
+        b1, b2 = 0.9, 0.999
+        c1, c2 = 1 - b1 ** t.astype(jnp.float32), 1 - b2 ** t.astype(jnp.float32)
+        m = jax.tree.map(lambda a, x: jnp.where(good, b1 * a + (1 - b1) * x, a), state["m"], g)
+        v = jax.tree.map(lambda a, x: jnp.where(good, b2 * a + (1 - b2) * x * x, a), state["v"], g)
+
+        def upd(rate):
+            def f(p, a, b):
+                step = (a / jnp.maximum(c1, 1e-8)) / (jnp.sqrt(b / jnp.maximum(c2, 1e-8)) + 1e-8) + (hp["wd"] * p if p.ndim >= 2 else 0.0)
+                return jnp.where(good, p - rate * step, p)
+            return f
+
+        p = {"lora": jax.tree.map(upd(lr), state["p"]["lora"], m["lora"], v["lora"]),
+             "heads": jax.tree.map(upd(head_lr), state["p"]["heads"], m["heads"], v["heads"])}
+        e = jax.tree.map(lambda a, x: ema * a + (1 - ema) * x, state["e"], p)
+        return dict(p=p, m=m, v=v, e=e, t=t), dict(loss=loss, norm=norm, good=good, **aux)
+
+    def eval_step(train, base, batch):
+        Z = forward(base, train, batch, arch, scale, block_scale, dtype)
+        lp, lc = heads_out(train, Z, batch, bessel)
+        return jax.nn.log_softmax(lp, -1), jax.nn.log_softmax(lc, -1)
+
+    return jax.jit(train_step, donate_argnums=(0,)), jax.jit(eval_step)
+
+
+def init_state(train):
+    z = lambda: jax.tree.map(lambda x: jnp.zeros_like(x), train)
+    return dict(p=train, m=z(), v=z(), e=jax.tree.map(lambda x: x + 0.0, train), t=jnp.zeros((), jnp.int32))
+
+
+def predict(eval_step, train, base, packer, toks, groups, max_k=4):
+    """(plain, centred) log-probabilities in passage order and which passages sat in clusters of 2+."""
+    n_tok = [len(t) for t in toks]
+    clusters = make_clusters(groups, n_tok, max_k, packer.L - packer.head - 4, packer.over)
+    plain, cent, multi = np.zeros((len(toks), 18)), np.zeros((len(toks), 18)), np.zeros(len(toks), bool)
+    for rows in packer.batches(clusters, n_tok, window=10**9):
+        b, which = packer.build(rows, toks)
+        lp, lc = eval_step(train, base, b)
+        n = len(which)
+        plain[which], cent[which], multi[which] = np.asarray(lp)[:n], np.asarray(lc)[:n], b["size"][:n] >= 2
+    return plain, cent, multi
+
+
+def export(train, arch, cfg_dir_meta, out, dtype=np.float32):
+    """A checkpoint in the published layout."""
+    from safetensors.numpy import save_file
+
+    os.makedirs(os.path.join(out, "adapter"), exist_ok=True)
+    sd = {}
+    for (a, b), g in zip(arch.groups, train["lora"]):
+        for m in MODS:
+            A, Bm = np.asarray(jax.device_get(g[m]["A"])), np.asarray(jax.device_get(g[m]["B"]))
+            for i in range(a, b):
+                n = f"base_model.model.layers.{i}.{HF[m]}"
+                sd[n + ".lora_A.weight"], sd[n + ".lora_B.weight"] = np.ascontiguousarray(A[i - a].astype(dtype)), np.ascontiguousarray(Bm[i - a].astype(dtype))
+    assert all(np.isfinite(v).all() for v in sd.values()), "non-finite adapter"
+    save_file(sd, os.path.join(out, "adapter", "adapter_model.safetensors"))
+    h = {k: np.asarray(jax.device_get(v)).astype(np.float32) for k, v in train["heads"].items()}
+    n = len(arch.read)
+    hs = {"plain.weight": h["pw"], "plain.bias": h["pb"], "centered.weight": h["cw"], "centered.bias": h["cb"]}
+    for i in range(n):
+        for j, kind in enumerate(("eos", "mean")):
+            hs[f"{kind}_norms.{i}.weight"], hs[f"{kind}_norms.{i}.bias"] = h["nw"][i + j * n], h["nb"][i + j * n]
+    assert all(np.isfinite(v).all() for v in hs.values()), "non-finite heads"
+    save_file({k: np.ascontiguousarray(v) for k, v in hs.items()}, os.path.join(out, "heads.safetensors"))
+    json.dump(cfg_dir_meta, open(os.path.join(out, "meta.json"), "w"))
+
+
+class Feeder:
+    """Builds batches in a background thread, a few ahead of the device."""
+
+    def __init__(self, gen, depth=8):
+        import queue
+
+        self.q, self.stop = queue.Queue(depth), False
+        self.t = threading.Thread(target=self._run, args=(gen,), daemon=True)
+        self.t.start()
+
+    def _run(self, gen):
+        try:
+            for x in gen:
+                while not self.stop:
+                    try:
+                        self.q.put(x, timeout=1)
+                        break
+                    except Exception:  # noqa: BLE001  (queue.Full)
+                        continue
+                if self.stop:
+                    return
+            self.q.put(None)
+        except Exception as e:  # noqa: BLE001
+            self.q.put(e)
+
+    def __iter__(self):
+        while True:
+            x = self.q.get()
+            if x is None:
+                return
+            if isinstance(x, Exception):
+                raise x
+            yield x
+
+    def close(self):
+        self.stop = True
+
+
+def devices_mesh():
+    return jax.make_mesh((jax.device_count(),), ("m",), axis_types=(jax.sharding.AxisType.Auto,))

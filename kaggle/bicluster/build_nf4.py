@@ -209,8 +209,149 @@ _wd.cancel()
 '''
 
 
-def build(tag, suffix=""):
-    """suffix: a second kernel for the same copy (the first Mistral one was deleted on 2026-12-23: 'ntl-mistral-nf4-p')."""
+# exp102: the copy kernel again for a reader whose check came in low (OLMo-3.1 32B: 0.717 on the 53 rows where the other
+# four readers give 0.85-0.89). Same copy and save as RUN, then, on the model in memory, readings that separate a weak
+# checkpoint from a reading that does not match its training: no LoRA, single passages, causal masks on all / sliding /
+# full layers, the 1,280-token cap; the two best again on 8 prompts. Nothing is asserted: the kernel completes and its
+# output is the copy.
+RUN_DIAG = r'''import gc, glob, importlib, inspect, json, os, shutil, sys, threading, time, traceback
+import numpy as np, pandas as pd, torch
+import bicl_reader
+NAME, CKPT, FIND, OUT = "__NAME__", "__CKPT__", "__FIND__", "/kaggle/working/__TAG__-nf4"
+t0 = time.time()
+log = lambda *a: print(f"[{time.time() - t0:6.0f}s]", *a, flush=True)
+_wd = threading.Timer(4800, lambda: (print("WATCHDOG: 80 minutes, stopping", flush=True), os._exit(1)))
+_wd.daemon = True
+_wd.start()
+import transformers
+log("transformers", transformers.__version__, "torch", torch.__version__)
+src = os.path.dirname(sorted(p for p in glob.glob("/kaggle/input/**/config.json", recursive=True) if FIND in p)[0])
+cj = json.load(open(src + "/config.json"))
+lt = cj.get("layer_types") or []
+log("config", json.dumps({k: v for k, v in cj.items() if k != "layer_types"}))
+log("layer_types", {t: lt.count(t) for t in set(lt)}, "first", lt[:8])
+try:
+    _m = importlib.import_module("transformers.models." + cj["model_type"] + ".modeling_" + cj["model_type"])
+    log("module", _m.__file__, "functions", [n for n in dir(_m) if inspect.isfunction(getattr(_m, n))])
+    for _n in dir(_m):
+        _c = getattr(_m, _n)
+        if inspect.isfunction(_c) and _c.__module__ == _m.__name__:
+            print(f"===== {_n}", flush=True)
+            print(inspect.getsource(_c), flush=True)
+        if not (inspect.isclass(_c) and _c.__module__ == _m.__name__) or _n.endswith("PreTrainedModel") \
+                or not _n.endswith(("Attention", "DecoderLayer", "Model", "Embedding")):
+            continue
+        for _f in ("__init__", "forward"):
+            try:
+                print(f"===== {_n}.{_f}", flush=True)
+                print(inspect.getsource(getattr(_c, _f)), flush=True)
+            except Exception as e:
+                print("   (no source)", repr(e)[:100], flush=True)
+except Exception:
+    traceback.print_exc()
+
+base = bicl_reader.fast_copy(src, "/tmp/__TAG__-base", log, threads=12)
+model = bicl_reader.load_model_4bit(base, log)
+log("loaded", [n for n, _ in model.named_children()], "attention", getattr(model.config, "_attn_implementation", None), "; saving")
+model.save_pretrained(OUT, safe_serialization=True, max_shard_size="4GB")
+for f in os.listdir(base):
+    if f.startswith(("tokenizer", "special_tokens", "tekken", "added_tokens", "vocab", "merges", "chat_template")):
+        shutil.copy(os.path.join(base, f), os.path.join(OUT, f))
+shutil.rmtree(base, ignore_errors=True)
+size = sum(os.path.getsize(os.path.join(OUT, f)) for f in os.listdir(OUT))
+log("saved", sorted(os.listdir(OUT)), f"{size / 2**30:.2f} GiB")
+assert "quantization_config" in json.load(open(os.path.join(OUT, "config.json")))
+
+comp = next(p for p in ("/kaggle/input/competitions/name-that-llm", "/kaggle/input/name-that-llm") if os.path.isfile(p + "/train.csv"))
+full = pd.read_csv(comp + "/train.csv", dtype={"id": str})
+labels = sorted(full.model.unique())
+prompts = sorted(full.prompt_id.unique())
+tr = full[full.prompt_id.isin(prompts[:8])].reset_index(drop=True)
+small = tr.prompt_id.isin(prompts[:3]).to_numpy()          # the 53 rows of the first check
+y = tr.model.map({l: i for i, l in enumerate(labels)}).to_numpy()
+g = np.unique(tr.prompt_id, return_inverse=True)[1]
+v24 = next(p for p in ("/kaggle/input/datasets/stupidxie/ntl-v24-assets", "/kaggle/input/ntl-v24-assets") if os.path.isdir(p))
+ck = f"{v24}/{CKPT}/{CKPT}"
+cfg = json.load(open(ck + "/meta.json"))["cfg"]
+spec = dict(name=NAME, path=OUT, ckpt=ck, quant_4bit=True, labels=labels, **json.loads('__SPEC__'))
+quiet = lambda *a: None
+summary, saved = {}, {}
+_orig = bicl_reader._ORIG_SDPA
+
+
+def _causal_on(which):
+    # the block mask of the reader, made causal on: 'all' layers, the 'sliding' ones or the 'full' ones
+    def f(query, key, value, attn_mask=None, **kw):
+        local = bool(getattr(bicl_reader._TLS, "local", False))
+        if attn_mask is not None and attn_mask.dtype == torch.bool and (which == "all" or (which == "sliding") == local):
+            L = attn_mask.shape[-1]
+            attn_mask = attn_mask & torch.ones(L, L, dtype=torch.bool, device=attn_mask.device).tril()
+        return _orig(query, key, value, attn_mask=attn_mask, **kw)
+    return f
+
+
+def reading(tag, rows, groups=None, causal=None, **kw):
+    idx = np.flatnonzero(rows)
+    t = time.time()
+    try:
+        if causal:
+            bicl_reader._ORIG_SDPA = _causal_on(causal)
+        r = bicl_reader.predict(dict(spec, **kw), tr.text.iloc[idx].tolist(), (g[idx] if groups is None else groups), quiet,
+                                model=model)
+    except Exception:
+        log("reading", tag, "FAILED")
+        traceback.print_exc()
+        return
+    finally:
+        bicl_reader._ORIG_SDPA = _orig
+        bicl_reader.uninstall()
+    yy = y[idx]
+    out = {}
+    for k, z in (("plain", r["plain"]), ("comb", bicl_reader.lsm(r["plain"] + 0.15 * r["cent"]))):
+        out[k] = (float((z.argmax(1) == yy).mean()), float(-z[np.arange(len(yy)), yy].mean()))
+    summary[tag] = dict(n=len(idx), plain=out["plain"], comb=out["comb"], s=round(time.time() - t))
+    saved[tag] = (idx, r["plain"], r["cent"])
+    log(f"reading {tag:22s} n {len(idx):3d}  plain acc {out['plain'][0]:.3f} nll {out['plain'][1]:.3f}  "
+        f"plain+0.15 centred acc {out['comb'][0]:.3f} nll {out['comb'][1]:.3f}  {time.time() - t:.0f} s")
+
+
+reading("no_lora", small)
+n = bicl_reader.attach_lora(model, ck + "/adapter/adapter_model.safetensors", cfg["alpha"] / cfg["r"])
+log(n, "LoRA pairs attached, scale", cfg["alpha"] / cfg["r"])
+reading("base", small)
+reading("single_passages", small, groups=np.arange(int(small.sum())))
+reading("cap1280", small, max_cluster_tokens=1280)
+reading("causal_all", small, causal="all", window=10**6)
+reading("causal_sliding", small, causal="sliding", window=10**6)
+reading("causal_full", small, causal="full", window=10**6)
+sw = cj.get("sliding_window")
+if sw and sw < 1900:
+    reading(f"window{sw}", small, window=int(sw))
+alll = np.ones(len(tr), bool)
+ranked = sorted((k for k in summary if k not in ("no_lora", "base")), key=lambda k: summary[k]["plain"][1])
+reading("base_8prompts", alll)
+for k in ranked[:1]:
+    if summary[k]["plain"][1] < summary["base"]["plain"][1] - 0.02:      # a variant that reads clearly better: on 8 prompts too
+        kw = dict(single_passages=dict(groups=np.arange(len(tr))), cap1280=dict(max_cluster_tokens=1280),
+                  causal_all=dict(causal="all", window=10**6), causal_sliding=dict(causal="sliding", window=10**6),
+                  causal_full=dict(causal="full", window=10**6)).get(k, dict(window=int(sw)) if sw else {})
+        reading(k + "_8prompts", alll, **kw)
+if "base_8prompts" in saved:
+    idx, pl, ce = saved["base_8prompts"]
+    sub = small[idx]
+    summary["base_8prompts_first3"] = float((pl[sub].argmax(1) == y[idx][sub]).mean())
+    log("base on 8 prompts, its first three prompts:", round(summary["base_8prompts_first3"], 3), "(the first check through the worker: 0.717)")
+    np.savez("/kaggle/working/nf4_check.npz", ids=tr.id.values.astype("U"), plain=pl, cent=ce)
+peak = [round(torch.cuda.max_memory_allocated(i) / 2**30, 2) for i in range(torch.cuda.device_count())]
+json.dump(dict(summary=summary, peak=peak, gib=size / 2**30), open("/kaggle/working/nf4_report.json", "w"), indent=1)
+log("REPORT", json.dumps(dict(summary=summary, peak=peak)))
+_wd.cancel()
+'''
+
+
+def build(tag, suffix="", diag=False):
+    """suffix: a second kernel for the same copy (the first Mistral one was deleted on 2026-12-23: 'ntl-mistral-nf4-p').
+    diag: the copy with the diagnostic readings of RUN_DIAG instead of the pass / fail check."""
     name_, ckpt, model, find, _ = READERS[tag]
     name = f"ntl-{tag}-nf4{suffix}"
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
@@ -219,7 +360,7 @@ def build(tag, suffix=""):
               "reader on it. Private."},
              code("%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")),
              code("%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")),
-             code((RUN_TEXT if tag in TEXT_OF_MULTIMODAL else RUN)
+             code((RUN_DIAG if diag else RUN_TEXT if tag in TEXT_OF_MULTIMODAL else RUN)
                   .replace("__NAME__", name_).replace("__CKPT__", ckpt).replace("__FIND__", find).replace("__TAG__", tag)
                   .replace("__SPEC__", json.dumps(CHECK_SPEC.get(tag, {}))))]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
@@ -237,4 +378,5 @@ def build(tag, suffix=""):
 
 
 if __name__ == "__main__":
-    build(sys.argv[1] if len(sys.argv) > 1 else "mistral", sys.argv[2] if len(sys.argv) > 2 else "")
+    build(sys.argv[1] if len(sys.argv) > 1 else "mistral", sys.argv[2] if len(sys.argv) > 2 else "",
+          diag=len(sys.argv) > 3 and sys.argv[3] == "diag")

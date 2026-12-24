@@ -390,16 +390,20 @@ class Packer:
         return b, np.asarray(which)
 
 
-def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.27, 0.19, 0.06, 0.06), impostor=0.05, n_all=None):
+def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.27, 0.19, 0.06, 0.06), impostor=0.05, n_all=None, near=None,
+                      near_p=0.0):
     """One pass over the passages: every prompt's answers in random clusters of 1-6 with independently drawn authors.
 
     The hidden test repeats authors inside its prompt groups (exp113), so a reader must not learn that the authors of a
     cluster differ. Where a prompt has several answers of a model, every member's author is drawn from the prompt's authors
     with replacement; where it has one answer per model a repeat cannot be drawn, and `excluded` takes that rule out of the
-    loss. With probability `impostor` one member of a cluster is swapped for a random passage."""
-    out = []
+    loss. With probability `impostor` one member of a cluster is swapped for a random passage. near: per prompt the
+    passages of the prompts most like it; the pipeline's groups merge such prompts (exp124), so with probability near_p a
+    part of a cluster comes from one of them (a passage on its own gets such a mate)."""
+    out, home = [], []
     limit = packer.L - packer.head
-    for rows in group_rows:
+    for g, rows in enumerate(group_rows):
+        home += [g - 1] * (len(out) - len(home))
         cells = {}
         for i in rng.permutation(rows):
             cells.setdefault(int(model[i]), []).append(int(i))
@@ -436,6 +440,18 @@ def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.
                 count[m] += 1
             out.append(cur)
             made += len(cur)
+    home += [len(group_rows) - 1] * (len(out) - len(home))
+    if near is not None and near_p > 0:
+        for c, g in zip(out, home):
+            if not near[g] or rng.random() >= near_p:
+                continue
+            twin = near[g][int(rng.integers(len(near[g])))]
+            m = min(len(twin), int(rng.integers(1, max(2, len(c) // 2 + 1))))
+            new = [int(i) for i in rng.choice(twin, m, replace=False)]
+            kept = c[m:] if len(c) > 1 else list(c)
+            both = [kept[i] if i < len(kept) else new[i - len(kept)] for i in rng.permutation(len(kept) + m)]
+            if packer.cost(n_tok, both) <= packer.L:
+                c[:] = both
     if impostor > 0 and n_all is not None:
         for c in out:
             if len(c) >= 2 and rng.random() < impostor:

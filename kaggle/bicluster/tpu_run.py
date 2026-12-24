@@ -13,7 +13,6 @@ Checkpoints go to <out>/<tag> in the published layout, evaluation log-probabilit
 """
 import json
 import os
-import re
 import sys
 import threading
 import time
@@ -28,6 +27,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
 import jax  # noqa: E402
 
 import tpu_cluster as C  # noqa: E402
+from pool_keys import norm, prompt_keys  # noqa: E402
 
 C.T0 = A["t0"]
 log = C.log
@@ -58,7 +58,6 @@ PAIRS = None
 def load_data(labels, tok, max_len):
     ix = {l: i for i, l in enumerate(labels)}
     enc = lambda s: [e.ids[:max_len] for e in tok.encode_batch([str(t) for t in s], add_special_tokens=False)]
-    norm = lambda s: re.sub(r"\W+", " ", str(s).lower()).strip()
     tr = pd.read_csv(A["train_csv"], dtype={"id": str})
     vault = pd.read_parquet(A["vault"])
     fresh = pd.read_csv(A["fresh_test"], dtype={"id": str}).merge(pd.read_csv(A["fresh_truth"], dtype={"id": str}).drop(columns=["text"], errors="ignore"), on="id")
@@ -87,21 +86,7 @@ def load_data(labels, tok, max_len):
     pool = pool[words.between(30, 300) & pool.model.isin(labels)]
     held = set(map(norm, fresh.text)) | set(map(norm, vault.text)) | set(map(norm, tr.text)) | set(map(norm, PAIRS.text if PAIRS is not None else []))
     pool = pool[~pool.text.map(norm).isin(held)].reset_index(drop=True)
-    # prompt groups: the canonical prompt, else the source's own group when it is one prompt and not a whole file
-    key = np.where(pool.prompt_canon.fillna("") != "", "C:" + pool.prompt_canon.fillna(""), "G:" + pool.prompt_group.fillna("").astype(str)).astype(object)
-    # two sources whose prompt ids the pool lost: joined back from the original files by their text
-    for j, (source, path) in enumerate(A["regroup"].items()):
-        rows = np.flatnonzero((pool.source_dataset == source).to_numpy())
-        d = pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path)
-        m = dict(zip(d.text.map(norm), d.prompt_id.astype(str)))
-        ids = pool.text.iloc[rows].map(norm).map(m)
-        ok = ids.notna().to_numpy()
-        key[rows[ok]] = [f"R{j}:{v}" for v in ids[ok]]
-        log(f"{source}: {ok.mean():.3f} of {len(rows)} passages joined to {ids.nunique()} prompts")
-    key = key.astype(str)
-    size = pd.Series(key).map(pd.Series(key).value_counts()).to_numpy()
-    single = (size > 300) | (key == "G:")
-    key = np.where(single, np.char.add("S:", np.arange(len(pool)).astype(str)), key)
+    key, single = prompt_keys(pool, A["regroup"], log)
     if A.get("limit_pool"):
         keep = np.sort(np.random.default_rng(1).permutation(len(pool))[: A["limit_pool"]])
         pool, key = pool.iloc[keep].reset_index(drop=True), key[keep]
@@ -122,7 +107,7 @@ def load_data(labels, tok, max_len):
         f"sources, {keep.sum():.0f} per pass; mean tokens "
         f"{np.mean([len(t) for t in toks]):.0f}; classes {dict(zip(labels, n_c.tolist()))}")
     off = dict(toks=enc(tr.text), y=tr.model.map(ix).to_numpy(), key=("T:" + tr.prompt_id.astype(str)).to_numpy())
-    return evals, dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep), off
+    return evals, dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key)), off
 
 
 def groups_of(key, offset=0):
@@ -202,6 +187,23 @@ def run_stage(tag, state, step_fn, batches, n_steps, stop_left, lr, head_lr, war
     return state, done, key
 
 
+def near_groups(key):
+    """Per group (in groups_of's order) the groups of the most similar other prompts (build_near.py)."""
+    if not A.get("near_file"):
+        return None
+    with np.load(A["near_file"], allow_pickle=False) as z:
+        names, idx, sim = z["keys"].astype(str), z["neighbours"], z["sim"]
+    u = np.unique(key)
+    at = np.searchsorted(u, names)
+    here = np.where((at < len(u)) & (u[np.minimum(at, len(u) - 1)] == names), at, -1)        # the file's row -> our group
+    out = [[] for _ in u]
+    for i, g in enumerate(here):
+        if g >= 0:
+            out[g] = [int(here[j]) for j, s in zip(idx[i], sim[i]) if j >= 0 and here[j] >= 0 and s >= A["near_min"]]
+    log(f"near prompts: {np.mean([len(v) > 0 for v in out]):.3f} of {len(u)} groups have some, {np.mean([len(v) for v in out if v]):.1f} each")
+    return out
+
+
 def repeats(rows, model):
     """The prompt of every passage and how many answers its model gave to that prompt."""
     n = sum(len(g) for g in rows)
@@ -227,8 +229,9 @@ def batch_stream(data, passes, copies_of=None):
     rules = lambda c: C.excluded(c, model, prompt, copies)
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
     for _ in range(passes):
-        now = [g for g, u, c in zip(rows, RNG.random(len(rows)), chance) if u < c]
-        cl = C.training_clusters(RNG, now, model, n_tok, PACK, impostor=A["impostor"], n_all=len(data["toks"]))
+        now = np.flatnonzero(RNG.random(len(rows)) < chance)
+        cl = C.training_clusters(RNG, [rows[i] for i in now], model, n_tok, PACK, impostor=A["impostor"], n_all=len(data["toks"]),
+                                 near=[[rows[j] for j in data["near"][i]] for i in now] if data.get("near") else None, near_p=A.get("near_p", 0.0))
         for _ in range(copies_of[1] if copies_of is not None else 0):
             cl += C.training_clusters(RNG, rows2, model, n_tok, PACK, impostor=0.0)
         cl = [cl[i] for i in RNG.permutation(len(cl))]

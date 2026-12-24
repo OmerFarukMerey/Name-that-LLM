@@ -146,6 +146,17 @@ def test_independent_authors(tmp_path):
         elif len(c) <= 3:
             assert not no.any()                                # a further answer of every author was left
     assert not C.excluded([0, 5400], model, prompt, copies).any()     # a passage of another prompt excludes nothing
+    # near-twin prompts: part of a cluster comes from one of the given neighbours, single passages get such a mate
+    near = [[rows[(k + 1) % 600]] if k % 2 else [] for k in range(600)]
+    tw = C.training_clusters(np.random.default_rng(1), rows, model, n_tok, packer, impostor=0.0, near=near, near_p=1.0)
+    for c in tw:
+        homes = {int(prompt[i]) for i in c}
+        assert len(set(c)) == len(c) and packer.cost(n_tok, c) <= packer.L and len(homes) <= 2
+        if len(homes) == 2:
+            a, b = sorted(homes)
+            assert (b == a + 1 and a % 2) or (a == 0 and b == 599)
+    mixed = np.mean([len({int(prompt[i]) for i in c}) == 2 for c in tw])
+    assert 0.4 < mixed < 0.6                                     # every cluster of the odd prompts
     # the loss: an excluded class is out of the softmax and gets no gradient
     mesh, arch, base, train = _jax(spec, meta)
     hp = dict(dropout=0.0, smoothing=0.05, center_w=0.0, wd=0.0, clip=1e9)

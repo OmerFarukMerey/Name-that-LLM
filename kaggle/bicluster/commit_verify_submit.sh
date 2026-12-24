@@ -18,6 +18,7 @@ except subprocess.TimeoutExpired:
 V=/private/tmp/claude-501/s/266829341968/scratchpad/verify
 BASE="0.764 line (lean base: 27B reader + DeBERTa + n-gram core, Bi-Cluster readers Phi-4 and Qwen3-14B, Flash gate, Kimi probe 0.08)"
 M3="0.769 line (lean base + three Bi-Cluster readers Phi-4, Qwen3-14B, Mistral-24B at share 0.7)"
+M4="0.773 line (lean base + four Bi-Cluster readers Phi-4, Qwen3-14B, Mistral-24B, Gemma-4 31B at share 0.7, native q8 off)"
 typeset -A MSG
 MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-lean-s100 "$BASE with the readers at share 1.0 (the base blend is the readers alone before native q8)"
@@ -34,7 +35,10 @@ MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-m3-n20-p55-k07 "$M3, native q8 share 0.20, Phi-4 / Qwen3-14B 55 / 45, Kimi probe weight 0.07"
      ntl-bicl-m3-n00-p55 "$M3, without the native q8 step (about an hour shorter), Phi-4 / Qwen3-14B 55 / 45"
      ntl-bicl-m4-n00-p55 "$M3 + a fourth reader, Gemma-4 31B (NF4 text-only copy, weight 0.265), without the native q8 step, Phi-4 / Qwen3-14B 55 / 45"
-     ntl-bicl-m4-n20-p55 "$M3 + a fourth reader, Gemma-4 31B (NF4 text-only copy, weight 0.265), native q8 share 0.20, Phi-4 / Qwen3-14B 55 / 45")
+     ntl-bicl-m4-n20-p55 "$M3 + a fourth reader, Gemma-4 31B (NF4 text-only copy, weight 0.265), native q8 share 0.20, Phi-4 / Qwen3-14B 55 / 45"
+     ntl-bicl-m5-n00-p55 "$M4, Phi-4 / Qwen3-14B 55 / 45, + a fifth reader: OLMo-3.1 32B (NF4 copy, published weight 0.164)"
+     ntl-bicl-m5-n00 "$M4 + the OLMo-3.1 32B reader, with the published Phi-4 / Qwen3-14B weights (0.118 / 0.154): the team's five-reader weights"
+     ntl-bicl-m4-n00 "$M4 with the published Phi-4 / Qwen3-14B weights (0.118 / 0.154) instead of 55 / 45")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
 st() { for i in 1 2 3 4 5; do s=$(kt kernels status omerfarukmerey/$1 | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }

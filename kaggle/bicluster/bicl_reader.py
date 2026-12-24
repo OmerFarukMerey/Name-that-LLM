@@ -199,7 +199,8 @@ def load_model_4bit(path, log=print, n0=None):
     cj = json.load(open(os.path.join(path, "config.json")))
     nl = (cj.get("text_config") or cj)["num_hidden_layers"]
     two = torch.cuda.device_count() >= 2
-    dmap = {"embed_tokens": 0, "rotary_emb": 0, "embed_dropout": 0, "norm": 1 if two else 0}
+    # (names a model does not have are ignored: "rotary_embs" is OLMo-3's, one table per attention type)
+    dmap = {"embed_tokens": 0, "rotary_emb": 0, "rotary_embs": 0, "embed_dropout": 0, "norm": 1 if two else 0}
     dmap.update({f"layers.{i}": (0 if (i < (n0 or nl // 2) or not two) else 1) for i in range(nl)})
     kw = dict(device_map=dmap, dtype=torch.float16, low_cpu_mem_usage=True)
     if "quantization_config" not in cj:
@@ -518,7 +519,8 @@ def predict(spec, texts, groups, log=print, model=None):
             Zc[cl] = d
             multi[cl] = True
     cent = lsm((Zc @ Wc.T + bc) / T)
+    peak = [round(torch.cuda.max_memory_allocated(i) / 2**30, 2) for i in range(torch.cuda.device_count())]
     log(f"  bicl {spec['name']}: {len(texts)} texts, {int(multi.sum())} in clusters of 2+, {stat['tok']} tokens at "
-        f"{stat['tok'] / max(time.time() - t1, 1e-6):.0f} tok/s, {time.time() - t0:.0f} s")
+        f"{stat['tok'] / max(time.time() - t1, 1e-6):.0f} tok/s, {time.time() - t0:.0f} s, peak GPU GiB {peak}")
     return dict(plain=plain, cent=cent, multi=multi, seconds=time.time() - t0, Z=Z if spec.get("keep_z") else None,
                 clusters=clusters)

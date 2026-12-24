@@ -17,6 +17,9 @@ from build_readereval import DOCKER, READERS  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 TEXT_OF_MULTIMODAL = {"gemma"}
+# the reader check on the copy runs with the settings a submission would use (OLMo-3.1 32B: passages up to 448 tokens,
+# so a cluster of four needs 1,900)
+CHECK_SPEC = {"olmo": {"max_cluster_tokens": 1900}}
 
 RUN = r'''import glob, json, os, shutil, subprocess, sys, time
 import numpy as np, pandas as pd, torch
@@ -53,7 +56,8 @@ os.makedirs("/kaggle/temp/nf4", exist_ok=True)
 tr[["id", "text"]].to_csv("/kaggle/temp/nf4/q.csv", index=False)
 np.save("/kaggle/temp/nf4/g.npy", np.unique(tr.prompt_id, return_inverse=True)[1])
 v24 = next(p for p in ("/kaggle/input/datasets/stupidxie/ntl-v24-assets", "/kaggle/input/ntl-v24-assets") if os.path.isdir(p))
-spec = dict(name=NAME, path=OUT, ckpt=f"{v24}/{CKPT}/{CKPT}", quant_4bit=True, labels=labels)
+spec = dict(name=NAME, path=OUT, ckpt=f"{v24}/{CKPT}/{CKPT}", quant_4bit=True, labels=labels, **json.loads('__SPEC__'))
+log("check spec", {k: v for k, v in spec.items() if k != "labels"})
 t = time.time()
 subprocess.run([sys.executable, "-u", "bicl_worker.py", "--query", "/kaggle/temp/nf4/q.csv", "--groups", "/kaggle/temp/nf4/g.npy",
                 "--spec", json.dumps(spec), "--out", "/kaggle/temp/nf4/out.npz"], check=True)
@@ -216,7 +220,8 @@ def build(tag, suffix=""):
              code("%%writefile bicl_reader.py\n" + (HERE / "bicl_reader.py").read_text(encoding="utf-8")),
              code("%%writefile bicl_worker.py\n" + (HERE / "bicl_worker.py").read_text(encoding="utf-8")),
              code((RUN_TEXT if tag in TEXT_OF_MULTIMODAL else RUN)
-                  .replace("__NAME__", name_).replace("__CKPT__", ckpt).replace("__FIND__", find).replace("__TAG__", tag))]
+                  .replace("__NAME__", name_).replace("__CKPT__", ckpt).replace("__FIND__", find).replace("__TAG__", tag)
+                  .replace("__SPEC__", json.dumps(CHECK_SPEC.get(tag, {}))))]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
     out = HERE / name

@@ -34,12 +34,17 @@ READERS = {
     # Gemma-4 31B, the same way: its text model alone in NF4 (kernel ntl-gemma-nf4, exp101); passages up to 448 tokens,
     # so whole clusters of four need a higher cluster cap than the other readers' 1,280 tokens
     "bicl_gemma": ("cluster_gemma4_31b_soup3_v21r_final", 0.2652, 0.9116, "gemma"),
+    # OLMo-3.1 32B Instruct, the same way (kernel ntl-olmo-nf4, exp102): a plain decoder, so its copy is the base model
+    # as AutoModel loads it; passages up to 448 tokens as for Gemma
+    "bicl_olmo": ("cluster_olmo32b_v22clean_448_final", 0.1637, 0.9433, "olmo"),
 }
 # the first copy kernel (ntl-mistral-nf4, made public with the 0.769 notebook on 12-23) was deleted an hour later;
 # this is the same build as a second, private kernel (build_nf4.py mistral -p)
 NF4_KERNEL = "omerfarukmerey/ntl-mistral-nf4-p"
 GEMMA_KERNEL = "omerfarukmerey/ntl-gemma-nf4"
 GEMMA_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True, "gpu0_layers": 26}
+OLMO_KERNEL = "omerfarukmerey/ntl-olmo-nf4"
+OLMO_SPEC = {"quant_4bit": True, "max_cluster_tokens": 1900, "precopy": True}
 # The Gemini-Flash specialist of the same team (stupidxie/ntl-v20-models): published lam 0.25, temperature 1.2598,
 # rows with family mass >= 0.06.
 GEMFLASH = dict(ckpt="cluster_gemflash_phi4_soup3_v22_v18r_final", temp=1.2598, min_fam_mass=0.06,
@@ -259,7 +264,7 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
-          args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None,
+          args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
           **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
@@ -309,14 +314,17 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     assert set(weights or {}) <= set(readers)
     specs = SPECS.replace("__READERS__", repr(chosen)) \
         .replace("__GEMFLASH__", repr(dict(GEMFLASH, lam=gemflash)) if gemflash > 0 else "None")
-    if any(READERS[n][3] == "gemma" for n in readers):      # only then: builds without it keep their cell text
+    big = [x for x in ("gemma", "olmo") if any(READERS[n][3] == x for n in readers)]
+    if big:             # only then: builds without these readers keep their cell text (and Gemma-only builds theirs)
         a = "BICL_SPECS = [\n"
         b = '         **({"quant_4bit": True} if b == "mistral" else {}))\n'
         assert specs.count(a) == 1 and specs.count(b) == 1
-        gs = dict(GEMMA_SPEC, **(gemma_spec or {}))
-        specs = specs.replace(a, 'import glob\n_bases["gemma"] = os.path.dirname(sorted(glob.glob('
-                                 '"/kaggle/input/**/gemma-nf4/config.json", recursive=True))[0])\n' + a) \
-            .replace(b, f'         **({{"quant_4bit": True}} if b == "mistral" else {gs!r} if b == "gemma" else {{}}))\n')
+        sp = {"gemma": dict(GEMMA_SPEC, **(gemma_spec or {})), "olmo": dict(OLMO_SPEC, **(olmo_spec or {}))}
+        specs = specs.replace(a, "import glob\n" + "".join(
+            f'_bases["{x}"] = os.path.dirname(sorted(glob.glob("/kaggle/input/**/{x}-nf4/config.json", recursive=True))[0])\n'
+            for x in big) + a) \
+            .replace(b, '         **({"quant_4bit": True} if b == "mistral" else '
+                     + "".join(f'{sp[x]!r} if b == "{x}" else ' for x in big) + "{}))\n")
     smoke_cell = SMOKE
     if smoke_only:      # the commit run exercises these readers only (the others ran in earlier commits)
         a = '        if _spec.get("family"):\n'
@@ -351,6 +359,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + [NF4_KERNEL]
     if any(READERS[n][3] == "gemma" for n in readers):
         m["kernel_sources"] = m["kernel_sources"] + [GEMMA_KERNEL]
+    if any(READERS[n][3] == "olmo" for n in readers):
+        m["kernel_sources"] = m["kernel_sources"] + [OLMO_KERNEL]
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
     d = HERE / name

@@ -261,6 +261,78 @@ def bicl_open_rows(tau):
 '''), ('''        assert len(rows) == len(test) and z["plain"].shape == (len(test), 18)
 ''', '''        assert (spec.get("open_below") or len(rows) == len(test)) and z["plain"].shape == (len(rows), 18)
 ''')]
+# split_above (exp114): the readers were trained on groups with one answer per model, and a mate of the same author costs them
+# 0.187 of accuracy; the hidden test repeats authors (exp113). Passages that the mix so far gives to one author with a
+# probability above the threshold are read in different clusters. On top of OPEN_RUNNER.
+SPLIT_RUNNER = [('''def bicl_open_rows(tau):
+''', '''def bicl_plan(P, groups, rows, max_k, above):
+    \"\"\"What to read together: (passage, cluster, main) per entry. A prompt group stays as it is unless two of its passages share
+    their author with probability sum_c P_i(c) P_j(c) > above: then no such pair is read together, and a passage that is left
+    alone gets one other passage of the group as context (an entry with main = False, whose own output is dropped).\"\"\"
+    rows, groups = np.sort(np.asarray(rows)), np.asarray(groups)
+    entry, cluster, main, n, split, extra = [], [], [], 0, 0, 0
+    for g in np.unique(groups[rows]):
+        idx = rows[groups[rows] == g]
+        S = P[idx] @ P[idx].T
+        np.fill_diagonal(S, 0.0)
+        bad = S > above
+        parts = max(1, -(-len(idx) // max_k))
+        if not bad.any():
+            sets = [(list(range(i, len(idx), parts)), []) for i in range(parts)]
+        else:
+            split += 1
+            sets = [([], []) for _ in range(parts)]
+            for i in np.argsort(-bad.sum(1), kind="stable").tolist():
+                fit = [c for c, _ in sets if len(c) < max_k and not bad[i, c].any()]
+                if fit:
+                    min(fit, key=len).append(i)
+                else:
+                    sets.append(([i], []))
+            sets = [c for c in sets if c[0]]
+            for c, context in sets:
+                if len(c) == 1:
+                    free = [j for j in range(len(idx)) if j != c[0] and not bad[c[0], j]]
+                    if free:
+                        context.append(min(free, key=lambda j: S[c[0], j]))
+                        extra += 1
+        for c, context in sets:
+            for j, keep in [(j, True) for j in sorted(c)] + [(j, False) for j in context]:
+                entry.append(int(idx[j]))
+                cluster.append(n)
+                main.append(keep)
+            n += 1
+    entry, main = np.array(entry), np.array(main)
+    assert np.array_equal(np.sort(entry[main]), rows)
+    log(f"  bicl plan: {len(rows)} passages in {n} clusters, {split} prompt groups split, {extra} context readings")
+    return entry, np.array(cluster), main
+
+
+def bicl_so_far():
+    \"\"\"The mix of the base blend and the readers so far, as calibrated probabilities (temperatures from the fresh rows).\"\"\"
+    lp, read = bicl_average()
+    z = sum(LP.values())
+    z = z / max(1, sum(abs(v).max() > 0 for v in LP.values())) if a.sk_div else z
+    z = z - z.max(1, keepdims=True)
+    z = z - np.log(np.exp(z).sum(1, keepdims=True))
+    z = np.where(read[:, None], ((1.0 - a.bicl_share) * np.maximum(z, np.log(1e-15)) + a.bicl_share * lp) / 1.15, z / 1.6)
+    p = np.exp(z - z.max(1, keepdims=True))
+    return p / p.sum(1, keepdims=True)
+
+
+def bicl_open_rows(tau):
+'''), ('''            np.save(f"{work}/{spec['name']}_rows.npy", _rows)
+            cmd += ["--rows", f"{work}/{spec['name']}_rows.npy"]
+''', '''            np.save(f"{work}/{spec['name']}_rows.npy", _rows)
+            cmd += ["--rows", f"{work}/{spec['name']}_rows.npy"]
+        if spec.get("split_above"):
+            try:
+                _todo = _rows if spec.get("open_below") and BICL else np.arange(len(test))
+                _e, _c, _m = bicl_plan(bicl_so_far(), Gte, _todo, int(spec.get("max_k", 4)), float(spec["split_above"]))
+                np.savez(f"{work}/{spec['name']}_plan.npz", rows=_e, groups=_c, main=_m)
+                cmd += ["--plan", f"{work}/{spec['name']}_plan.npz"]
+            except Exception as _e:  # noqa: BLE001
+                log("BICL PLAN SKIPPED, the prompt groups are read as they are:", repr(_e)[:200])
+''')]
 OPEN_MIX = [('''    wsum = sum(float(s.get("w", 1.0)) for s in used)
     lpc = 0.0
     for s in used:
@@ -392,7 +464,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -409,6 +481,11 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         for old, new in OPEN_MIX:
             assert mix.count(old) == 1, old
             mix = mix.replace(old, new)
+    if split_above:
+        assert open_below and max_k
+        for old, new in SPLIT_RUNNER:
+            assert runner.count(old) == 1, old
+            runner = runner.replace(old, new)
     swap(cells, inf, 'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n',
          'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n' + runner)
     old = cells[inf]["source"]
@@ -458,6 +535,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         a = f'"w": w, "temp": t{f", {chr(34)}max_k{chr(34)}: {int(max_k)}" if max_k else ""}}},\n'
         assert specs.count(a) == 1, a
         specs = specs.replace(a, a[:-3] + f', **({{}} if b in ("phi4", "q14") else {{"open_below": {float(open_below)}}})}},\n')
+    if split_above:         # every reader
+        a = f'"w": w, "temp": t, "max_k": {int(max_k)}, **('
+        assert specs.count(a) == 1, a
+        specs = specs.replace(a, f'"w": w, "temp": t, "max_k": {int(max_k)}, "split_above": {float(split_above)}, **(')
     if any(READERS[n][3] == "qwen32" for n in readers):
         a, b = "_bases = {\n", '"ckpt": f"{_v24}/{c}/{c}"'
         assert specs.count(a) == 1 and specs.count(b) == 1
@@ -515,6 +596,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + (f"; {config}" if config else "") + (f"; {args}" if args else "")
         + (f"; up to {max_k} passages of a prompt read together" if max_k else "") + (f"; GLM stage {glm}" if glm else "")
         + (f"; the large readers read only prompt groups with a passage below {open_below}" if open_below else "")
+        + (f"; passages that share their author with probability above {split_above} are read in different clusters" if split_above else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
     out = dict(nb, cells=cells)

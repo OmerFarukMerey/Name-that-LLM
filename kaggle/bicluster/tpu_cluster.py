@@ -301,17 +301,20 @@ class Packer:
             if cur:
                 yield cur
 
-    def build(self, rows, toks, y=None, w=None):
-        """-> batch arrays and, per used slot, the passage index."""
+    def build(self, rows, toks, y=None, w=None, rules=None):
+        """-> batch arrays and, per used slot, the passage index. rules: cluster -> excluded classes per member."""
         B, L, S, c = self.B, self.L, self.S, self.cfg
         b = dict(ids=np.full((B, L), self.pad, np.int32), pos=np.zeros((B, L), np.int32), seg=np.zeros((B, L), np.int32),
                  pid=np.zeros((B, L), np.int32), row=np.zeros(S, np.int32), eos=np.zeros(S, np.int32), cnt=np.ones(S, np.float32),
-                 cid=np.full(S, S - 1, np.int32), size=np.zeros(S, np.int32), y=np.full(S, -1, np.int32), w=np.zeros(S, np.float32))
+                 cid=np.full(S, S - 1, np.int32), size=np.zeros(S, np.int32), y=np.full(S, -1, np.int32), w=np.zeros(S, np.float32),
+                 no=np.zeros((S, 18), bool))
         which, s, n_cl = [], 0, 0
         for r, clusters in enumerate(rows):
             at = 0
             for j, cl in enumerate(clusters):
                 ids, start = list(c["header_ids"]), at
+                if rules is not None:
+                    b["no"][s:s + len(cl)] = rules(cl)
                 for m, i in enumerate(cl):
                     ids += c["open_ids_list"][m]
                     a = start + len(ids)
@@ -333,25 +336,51 @@ class Packer:
 
 
 def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.27, 0.19, 0.06, 0.06), impostor=0.05, n_all=None):
-    """One pass over the passages: every prompt's answers in random clusters of 1-6, one answer per model in a cluster
-    where the prompt allows it; with probability `impostor` one member of a cluster is swapped for a random passage."""
+    """One pass over the passages: every prompt's answers in random clusters of 1-6 with independently drawn authors.
+
+    The hidden test repeats authors inside its prompt groups (exp113), so a reader must not learn that the authors of a
+    cluster differ. Where a prompt has several answers of a model, every member's author is drawn from the prompt's authors
+    with replacement; where it has one answer per model a repeat cannot be drawn, and `excluded` takes that rule out of the
+    loss. With probability `impostor` one member of a cluster is swapped for a random passage."""
     out = []
     limit = packer.L - packer.head
     for rows in group_rows:
-        left = [int(i) for i in rng.permutation(rows)]
-        while left:
-            k = 1 + int(rng.choice(len(p_k), p=p_k)) if len(left) > 1 else 1
-            cur, used, tok, skipped = [], set(), 0, []
-            for i in left:
+        cells = {}
+        for i in rng.permutation(rows):
+            cells.setdefault(int(model[i]), []).append(int(i))
+        if len(cells) == len(rows):                         # one answer per model: a random partition
+            left = [int(i) for i in rng.permutation(rows)]
+            while left:
+                k = 1 + int(rng.choice(len(p_k), p=p_k)) if len(left) > 1 else 1
+                cur, tok, skipped = [], 0, []
+                for i in left:
+                    t = n_tok[i] + packer.over
+                    if len(cur) < k and tok + t <= limit:
+                        cur.append(i)
+                        tok += t
+                    else:
+                        skipped.append(i)
+                left = skipped
+                out.append(cur)
+            continue
+        names, at, made = list(cells), dict.fromkeys(cells, 0), 0
+        while made < len(rows):
+            k, cur, tok, count = 1 + int(rng.choice(len(p_k), p=p_k)), [], 0, dict.fromkeys(names, 0)
+            for _ in range(k):
+                free = [m for m in names if count[m] < len(cells[m])]
+                if not free:
+                    break
+                m = free[int(rng.integers(len(free)))]
+                i = cells[m][at[m] % len(cells[m])]
                 t = n_tok[i] + packer.over
-                if len(cur) < k and model[i] not in used and tok + t <= limit:
-                    cur.append(i)
-                    used.add(model[i])
-                    tok += t
-                else:
-                    skipped.append(i)
-            left = skipped
+                if cur and tok + t > limit:
+                    break
+                cur.append(i)
+                tok += t
+                at[m] += 1
+                count[m] += 1
             out.append(cur)
+            made += len(cur)
     if impostor > 0 and n_all is not None:
         for c in out:
             if len(c) >= 2 and rng.random() < impostor:
@@ -359,6 +388,17 @@ def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.
                 if packer.cost(n_tok, c) - n_tok[c[j]] + n_tok[i] <= packer.L and i not in c:
                     c[j] = i
     return [out[i] for i in rng.permutation(len(out))]
+
+
+def excluded(cluster, model, group, copies, classes=18):
+    """(k, classes) bool: the classes a passage could not have had when its cluster was drawn: the authors of the other
+    answers to the same prompt of which no further answer is left. copies[i]: answers of i's model to i's prompt."""
+    no = np.zeros((len(cluster), classes), bool)
+    for a, i in enumerate(cluster):
+        others = [j for b, j in enumerate(cluster) if b != a and group[j] == group[i]]
+        for j in others:
+            no[a, model[j]] = sum(model[x] == model[j] for x in others) >= copies[j]
+    return no
 
 
 # ------------------------------------------------------------------------------------------------------------ training
@@ -370,9 +410,12 @@ def make_steps(arch, mesh, scale, block_scale, bessel, hp, dtype=bf16):
         lp, lc = heads_out(train, Z, batch, bessel, hp["dropout"], rng)
         y, w = jnp.maximum(batch["y"], 0), batch["w"]
 
+        no = batch["no"]                                    # classes the sampling of the cluster ruled out
+
         def ce(l):
-            l = jax.nn.log_softmax(l, -1)
-            return -((1 - hp["smoothing"]) * jnp.take_along_axis(l, y[:, None], 1)[:, 0] + hp["smoothing"] * l.mean(-1))
+            l = jax.nn.log_softmax(jnp.where(no, -1e9, l), -1)
+            even = jnp.where(no, 0.0, l).sum(-1) / jnp.maximum((~no).sum(-1), 1)
+            return -((1 - hp["smoothing"]) * jnp.take_along_axis(l, y[:, None], 1)[:, 0] + hp["smoothing"] * even)
 
         many = (batch["size"] >= 2).astype(jnp.float32)
         den = jnp.maximum(w.sum(), 1e-6)

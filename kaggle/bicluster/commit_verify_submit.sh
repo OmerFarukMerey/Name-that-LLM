@@ -43,6 +43,7 @@ MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-m6q-k6-o8 "as ntl-bicl-m5q-k6 + a sixth reader: OLMo-3.1 32B (weight 0.164); the four large readers read only prompt groups that still hold a passage below probability 0.8"
      ntl-bicl-m6q-k6-nd-o8 "as ntl-bicl-m6q-k6-o8, without the DeBERTa member"
      ntl-bicl-m6q-k6-s80-o8 "as ntl-bicl-m6q-k6-o8, readers' share of the base blend 0.8 (was 0.7)"
+     ntl-bicl-m6q-k6-o8-sp "as ntl-bicl-m6q-k6-o8; two passages of a prompt group whose author the mix so far takes for the same with probability above 0.35 are read in different clusters (the readers assume that all authors of a group differ)"
      ntl-bicl-m6q-k6-g72-o8 "as ntl-bicl-m6q-k6-o8, GLM stage with the reader team's own weights (hybrid alpha 0.60, marginal weight 0.72, cover 0.42; were 0.55 / 1.2 / 0.40)")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
@@ -98,10 +99,11 @@ done
 [ $n = 0 ] && { echo "nothing submitted"; exit 1; }
 kt competitions submissions name-that-llm --csv | sed -n "2,$((n+1))p" | cut -c1-110
 
-# 5. scores
+# 5. scores of these submissions (found by their messages: others may be submitted meanwhile)
+pat=$(printf '%s: |' $ok); pat=${pat%|}
 prev=""
 while true; do
-  out=$(kt competitions submissions name-that-llm --csv | grep -v TIMEOUT | sed -n "2,$((n+1))p" | awk -F, '{print $1, $(NF-2), $(NF-1)}')
+  out=$(kt competitions submissions name-that-llm --csv | grep -v TIMEOUT | grep -E "$pat" | head -$n | awk -F, '{print $1, $(NF-2), $(NF-1)}')
   if [ -n "$out" ] && [ "$out" != "$prev" ]; then echo "$(date -u '+%Y-%m-%d %H:%M:%S')"; echo "$out"; prev="$out"; fi
   [ -n "$out" ] && ! echo "$out" | grep -q PENDING && { echo "ALL SCORED $(date -u +%H:%M)"; break; }
   sleep 240

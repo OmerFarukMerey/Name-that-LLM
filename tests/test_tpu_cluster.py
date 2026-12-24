@@ -89,7 +89,9 @@ def test_training_export_and_reload(tmp_path, monkeypatch):
             cl = C.training_clusters(rng, rows, y, n_tok, packer, n_all=n)
             if epoch == 0:
                 flat = sorted(i for c in C.training_clusters(rng, rows, y, n_tok, packer, impostor=0.0) for i in c)
-                assert flat == list(range(n))                  # one pass covers every passage once
+                once = [i for g in rows if len(set(y[g])) == len(g) for i in g]
+                assert all(flat.count(i) == 1 for i in once)   # one answer per model: one pass covers every passage once
+                assert n <= len(flat) <= 1.3 * n and len(set(flat)) > 0.75 * n
             for r in packer.batches(cl, n_tok):
                 b, which = packer.build(r, toks_t, y, np.ones(n, np.float32))
                 assert (b["y"][: len(which)] == y[which]).all()
@@ -108,3 +110,54 @@ def test_training_export_and_reload(tmp_path, monkeypatch):
     ref = bicl_reader.predict(dict(spec, ckpt=str(out)), texts, groups, lambda *a: None)
     assert np.abs(plain - ref["plain"]).max() < 5e-4 and np.abs(cent - ref["cent"])[multi].max() < 5e-4
     assert np.abs(half - plain).max() < 0.5 and np.mean(half.argmax(1) == plain.argmax(1)) > 0.85
+
+
+def test_independent_authors(tmp_path):
+    """Clusters repeat an author as often as independent draws would, and where a prompt has one answer per model the other
+    members' authors leave the loss: the logits of an excluded class get no gradient."""
+    spec, texts, groups, meta, toks = _make(tmp_path, "mistral")
+    cfg = meta["cfg"]
+    packer = C.Packer(cfg, 2, 96, 16)
+    rng = np.random.default_rng(0)
+    # 300 prompts with three answers of each of six models, 300 with one answer of each of eight
+    model = np.concatenate([np.tile(np.repeat(np.arange(6), 3), 300), np.tile(np.arange(8), 300)])
+    rows = [np.arange(i * 18, i * 18 + 18) for i in range(300)] + [np.arange(5400 + i * 8, 5408 + i * 8) for i in range(300)]
+    prompt = np.concatenate([np.full(len(g), k) for k, g in enumerate(rows)])
+    copies = np.array([(model[rows[prompt[i]]] == model[i]).sum() for i in range(len(model))])
+    n_tok = [4] * len(model)
+    cl = C.training_clusters(rng, rows, model, n_tok, packer, impostor=0.0)
+    pairs = lambda sel: [(model[a], model[b]) for c in cl if sel(c[0]) for x, a in enumerate(c) for b in c[x + 1:]]
+    many, one = pairs(lambda i: i < 5400), pairs(lambda i: i >= 5400)
+    assert abs(np.mean([a == b for a, b in many]) - 1 / 6) < 0.02 and not any(a == b for a, b in one)
+    assert all(len(set(c)) == len(c) and len({prompt[i] for i in c}) == 1 for c in cl)
+    for c in cl:
+        no = C.excluded(c, model, prompt, copies)
+        assert not no[np.arange(len(c)), model[c]].any()       # never the passage's own class
+        if c[0] >= 5400:
+            assert (no.sum(1) == len(c) - 1).all()
+        elif len(c) <= 3:
+            assert not no.any()                                # a further answer of every author was left
+    assert not C.excluded([0, 5400], model, prompt, copies).any()     # a passage of another prompt excludes nothing
+    # the loss: an excluded class is out of the softmax and gets no gradient
+    mesh, arch, base, train = _jax(spec, meta)
+    hp = dict(dropout=0.0, smoothing=0.05, center_w=0.0, wd=0.0, clip=1e9)
+    y, prompt2, copies2 = np.array([3, 7]), np.zeros(2, int), np.ones(2, int)
+    with jax.set_mesh(mesh):
+        tr, ev = C.make_steps(arch, mesh, cfg["alpha"] / cfg["r"], cfg["block_scale"], True, hp, jnp.float32)
+        b, _ = packer.build([[[0, 1]]], toks, y, np.ones(2, np.float32), lambda c: C.excluded(c, y, prompt2, copies2))
+        assert b["no"][0].nonzero()[0].tolist() == [7] and b["no"][1].nonzero()[0].tolist() == [3]
+        lp = np.asarray(ev(train, base, b)[0])[:2]
+        want = 0.0
+        for i in range(2):
+            keep = ~b["no"][i]
+            l = lp[i][keep] - np.logaddexp.reduce(lp[i][keep])
+            want -= (0.95 * l[np.flatnonzero(keep).tolist().index(y[i])] + 0.05 * l.mean()) / 2
+        before = np.asarray(train["heads"]["pb"]).copy()
+        state, aux = tr(C.init_state(train), base, b, jax.random.PRNGKey(0), 0.0, 1.0, 0.0)
+        assert abs(float(aux["loss"]) - want) < 1e-4
+        # classes 3 and 7 are excluded for one member each, every other class for none: all biases move but by one step of
+        # Adam's size; a class excluded for both members would stay
+        b["no"][:2, 5] = True
+        state, _ = tr(C.init_state(C.load_trainable(spec["ckpt"], arch, mesh)), base, b, jax.random.PRNGKey(0), 0.0, 1.0, 0.0)
+        moved = np.abs(np.asarray(state["p"]["heads"]["pb"]) - before) > 1e-3
+        assert not moved[5] and moved[[i for i in range(18) if i != 5]].all()

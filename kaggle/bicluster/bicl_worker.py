@@ -4,7 +4,9 @@ A reader loads a 14B model over both GPUs. In-process, transformers' allocator w
 GPU, and a single small tensor left inside it keeps the whole block (13.5 GiB) from being returned: the next stage that
 runs as a subprocess (the 27B reader) then finds no memory. A subprocess gives everything back when it exits.
 
-    python bicl_worker.py --query q.csv --groups g.npy --spec '<json>' --out out.npz [--rows rows.npy]
+    python bicl_worker.py --query q.csv --groups g.npy --spec '<json>' --out out.npz [--rows rows.npy | --plan plan.npz]
+
+plan.npz: rows (passage per entry), groups (cluster per entry), main (entries whose output is kept; the others are context).
 """
 import argparse
 import json
@@ -32,6 +34,7 @@ def main():
     ap.add_argument("--spec", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", default="")
+    ap.add_argument("--plan", default="")
     a = ap.parse_args()
     import bicl_reader
 
@@ -41,7 +44,15 @@ def main():
     groups = np.load(a.groups)
     assert groups.shape == (len(texts),)
     rows = np.load(a.rows) if a.rows else np.arange(len(texts))
-    r = bicl_reader.predict(spec, [texts[i] for i in rows], groups[rows], log)
+    if a.plan:
+        with np.load(a.plan) as p:
+            entry, cluster, main = p["rows"], p["groups"], p["main"]
+        keep = np.flatnonzero(main)
+        assert len(entry) == len(cluster) == len(main) and len(set(entry[keep].tolist())) == len(keep)
+        r = bicl_reader.predict(spec, [texts[i] for i in entry], cluster, log)
+        r, rows = {k: v[keep] if k in ("plain", "cent", "multi") else v for k, v in r.items()}, entry[keep]
+    else:
+        r = bicl_reader.predict(spec, [texts[i] for i in rows], groups[rows], log)
     assert r["plain"].shape[0] == len(rows) and np.isfinite(r["plain"]).all() and np.isfinite(r["cent"]).all()
     tmp = a.out + ".tmp.npz"
     np.savez(tmp, ids=q.id.values[rows].astype("U"), rows=rows, plain=r["plain"].astype(np.float32),

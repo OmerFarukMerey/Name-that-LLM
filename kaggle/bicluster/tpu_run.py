@@ -52,6 +52,9 @@ def memory():
 
 
 # ------------------------------------------------------------------------------------------------------------------ data
+PAIRS = None
+
+
 def load_data(labels, tok, max_len):
     ix = {l: i for i, l in enumerate(labels)}
     enc = lambda s: [e.ids[:max_len] for e in tok.encode_batch([str(t) for t in s], add_special_tokens=False)]
@@ -73,12 +76,16 @@ def load_data(labels, tok, max_len):
     evals = {"fresh": (enc(fresh.text), z["groups"], fresh.model.map(ix).to_numpy(), fresh.id.astype(str).to_numpy()),
              "exam": (enc(vault.text), vg, vault.model.map(ix).to_numpy(), vault.id.astype(str).to_numpy()),
              "train8": (enc(small.text), np.unique(small.prompt_id, return_inverse=True)[1], small.model.map(ix).to_numpy(), small.id.to_numpy())}
+    if A.get("pairs") and os.path.isfile(A["pairs"]):       # exp114: the same passage alone, with a mate of its own author, with another author's
+        global PAIRS
+        PAIRS = pd.read_csv(A["pairs"], dtype={"id": str})
+        evals["pairs"] = (enc(PAIRS.text), PAIRS.group.to_numpy(), PAIRS.model.map(ix).to_numpy(), PAIRS.id.to_numpy())
     pool = pd.read_parquet(A["pool"])
     n0 = len(pool)
     pool = pool[~pool.source_dataset.str.startswith(tuple(A["exclude_sources"]))]
     words = pool.text.str.split().str.len()
     pool = pool[words.between(30, 300) & pool.model.isin(labels)]
-    held = set(map(norm, fresh.text)) | set(map(norm, vault.text)) | set(map(norm, tr.text))
+    held = set(map(norm, fresh.text)) | set(map(norm, vault.text)) | set(map(norm, tr.text)) | set(map(norm, PAIRS.text if PAIRS is not None else []))
     pool = pool[~pool.text.map(norm).isin(held)].reset_index(drop=True)
     # prompt groups: the canonical prompt, else the source's own group when it is one prompt and not a whole file
     key = np.where(pool.prompt_canon.fillna("") != "", "C:" + pool.prompt_canon.fillna(""), "G:" + pool.prompt_group.fillna("").astype(str)).astype(object)
@@ -128,7 +135,7 @@ def groups_of(key, offset=0):
 # ----------------------------------------------------------------------------------------------------------- evaluation
 def evaluate(tag, train, sets, save=True):
     res, dump = {}, {}
-    for name in sets:
+    for name in [s for s in sets if s in EVALS]:
         toks, groups, y, ids = EVALS[name]
         t = time.time()
         plain, cent, multi = C.predict(EVAL, train, BASE, PACK, toks, groups)
@@ -141,7 +148,11 @@ def evaluate(tag, train, sets, save=True):
         dump.update({f"{name}__plain": plain.astype(np.float32), f"{name}__cent": cent.astype(np.float32), f"{name}__multi": multi,
                      f"{name}__ids": ids.astype("U"), f"{name}__y": y, f"{name}__groups": groups})
         assert np.isfinite(plain).all()
-    log(f"EVAL {tag}", json.dumps({k: {a: round(b, 4) for a, b in v.items()} for k, v in res.items()}))
+        if name == "pairs":
+            hit = PAIRS.assign(hit=plain.argmax(1) == y)[PAIRS.role == "x"].groupby(["source", "setting"]).hit.mean()
+            res[name]["x"] = {"/".join(k): round(float(v), 4) for k, v in hit.items()}
+            log(f"PAIRS {tag}", json.dumps(res[name]["x"]))
+    log(f"EVAL {tag}", json.dumps({k: {a: round(b, 4) for a, b in v.items() if a != "x"} for k, v in res.items()}))
     report["evals"][tag] = res
     if save:
         np.savez_compressed(os.path.join(OUT, f"eval_{tag}.npz"), **dump)
@@ -191,6 +202,16 @@ def run_stage(tag, state, step_fn, batches, n_steps, stop_left, lr, head_lr, war
     return state, done, key
 
 
+def repeats(rows, model):
+    """The prompt of every passage and how many answers its model gave to that prompt."""
+    n = sum(len(g) for g in rows)
+    prompt, copies = np.zeros(n, np.int64), np.zeros(n, np.int64)
+    for k, g in enumerate(rows):
+        prompt[g] = k
+        copies[g] = np.bincount(model[g], minlength=18)[model[g]]
+    return prompt, copies
+
+
 def batch_stream(data, passes, copies_of=None):
     """Batches over `data` for a number of passes; copies_of: (data2, n) mixes n passes of a second set into each pass."""
     toks, y, w, model, rows = list(data["toks"]), data["y"], data["w"], data["y"], groups_of(data["key"])
@@ -202,15 +223,17 @@ def batch_stream(data, passes, copies_of=None):
         y, w = np.concatenate([y, d2["y"]]), np.concatenate([w, np.ones(len(d2["y"]), np.float32)])
         model = y
     n_tok = [len(t) for t in toks]
+    prompt, copies = repeats(rows + rows2, model)
+    rules = lambda c: C.excluded(c, model, prompt, copies)
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
     for _ in range(passes):
         now = [g for g, u, c in zip(rows, RNG.random(len(rows)), chance) if u < c]
-        cl = C.training_clusters(RNG, now, model, n_tok, PACK, n_all=len(data["toks"]))
+        cl = C.training_clusters(RNG, now, model, n_tok, PACK, impostor=A["impostor"], n_all=len(data["toks"]))
         for _ in range(copies_of[1] if copies_of is not None else 0):
             cl += C.training_clusters(RNG, rows2, model, n_tok, PACK, impostor=0.0)
         cl = [cl[i] for i in RNG.permutation(len(cl))]
         for r in PACK.batches(cl, n_tok):
-            b, which = PACK.build(r, toks, y, w)
+            b, which = PACK.build(r, toks, y, w, rules)
             yield b, int((b["seg"] > 0).sum())
 
 
@@ -241,7 +264,7 @@ with jax.set_mesh(MESH):
     TRAIN = C.load_trainable(A["ckpt"], ARCH, MESH)
     log(f"loaded {ARCH.NL} layers on {jax.device_count()} devices in {time.time() - t:.0f} s", memory())
     STEP, EVAL = C.make_steps(ARCH, MESH, SCALE, CFG["block_scale"], BESSEL, HP, dtype)
-    first = evaluate("init", TRAIN, ("train8", "fresh", "exam"))
+    first = evaluate("init", TRAIN, ("train8", "fresh", "exam", "pairs"))
     need = A.get("init_fresh_min")
     if need and first["fresh"]["plain"] < need:
         log(f"STOP: the published reader reads {first['fresh']['plain']:.4f} here, at least {need} expected")
@@ -295,13 +318,13 @@ with jax.set_mesh(MESH):
         if n1 > 0:
             state, d1, key = run_stage("stage1", state, STEP, batch_stream(POOL, 1 + int(np.ceil(A["max_passes"])), (OFFICIAL, A["official_copies"])),
                                        n1, reserve, A["lr"], A["head_lr"], min(200, n1 // 10 + 1), 0.05, A["ema"], key, on_time)
-            evaluate("stage1", state["e"], ("train8", "fresh", "exam"))
+            evaluate("stage1", state["e"], ("train8", "fresh", "exam", "pairs"))
             checkpoint("stage1", state["e"])
         if steps2 > 0:
             state = C.init_state(jax.tree.map(lambda x: x + 0.0, state["e"]))
             state, d2, key = run_stage("stage2", state, STEP, batch_stream(off2, 1 + int(np.ceil(A["stage2_passes"]))), steps2, 420, A["lr2"], A["head_lr2"],
                                        max(1, steps2 // 10), 0.1, 0.98, key)
-            evaluate("final", state["e"], ("train8", "fresh", "exam"))
+            evaluate("final", state["e"], ("train8", "fresh", "exam", "pairs"))
             checkpoint("final", state["e"])
         report["done"] = True
     except Exception:

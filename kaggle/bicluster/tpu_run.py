@@ -264,7 +264,9 @@ with jax.set_mesh(MESH):
     TRAIN = C.load_trainable(A["ckpt"], ARCH, MESH)
     log(f"loaded {ARCH.NL} layers on {jax.device_count()} devices in {time.time() - t:.0f} s", memory())
     STEP, EVAL = C.make_steps(ARCH, MESH, SCALE, CFG["block_scale"], BESSEL, HP, dtype)
+    t = time.time()
     first = evaluate("init", TRAIN, ("train8", "fresh", "exam", "pairs"))
+    eval_s = time.time() - t                                # two more of these follow (after each stage)
     need = A.get("init_fresh_min")
     if need and first["fresh"]["plain"] < need:
         log(f"STOP: the published reader reads {first['fresh']['plain']:.4f} here, at least {need} expected")
@@ -303,10 +305,10 @@ with jax.set_mesh(MESH):
         sec = (time.time() - t) / n
         state = C.init_state(s_["p"])
         del s_
-        reserve = 600 + steps2 * sec * 1.1 + (0 if A.get("cpu_test") else 240)
-        fit = int((left() - reserve) / (sec * 1.03))
+        reserve = 240 + 2.1 * eval_s + steps2 * sec * 1.1
+        fit = int((left() - reserve - 0.7 * eval_s * len(A["eval_at"])) / (sec * 1.03))
         n1 = int(min(A["max_passes"] * per_pass, fit))
-        log(f"compiled in {compile_s:.0f} s, {sec:.2f} s/step; one pass = {per_pass:.0f} steps; stage 1: {n1} steps ({n1 / per_pass:.2f} passes), "
+        log(f"compiled in {compile_s:.0f} s, {sec:.2f} s/step, {eval_s:.0f} s per evaluation; one pass = {per_pass:.0f} steps; stage 1: {n1} steps ({n1 / per_pass:.2f} passes), "
             f"stage 2: {steps2} steps", memory())
         marks = [int(n1 * q) for q in A["eval_at"]]
 
@@ -322,7 +324,7 @@ with jax.set_mesh(MESH):
             checkpoint("stage1", state["e"])
         if steps2 > 0:
             state = C.init_state(jax.tree.map(lambda x: x + 0.0, state["e"]))
-            state, d2, key = run_stage("stage2", state, STEP, batch_stream(off2, 1 + int(np.ceil(A["stage2_passes"]))), steps2, 420, A["lr2"], A["head_lr2"],
+            state, d2, key = run_stage("stage2", state, STEP, batch_stream(off2, 1 + int(np.ceil(A["stage2_passes"]))), steps2, 120 + 1.05 * eval_s, A["lr2"], A["head_lr2"],
                                        max(1, steps2 // 10), 0.1, 0.98, key)
             evaluate("final", state["e"], ("train8", "fresh", "exam", "pairs"))
             checkpoint("final", state["e"])

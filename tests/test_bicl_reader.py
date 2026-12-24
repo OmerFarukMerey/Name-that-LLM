@@ -32,13 +32,22 @@ def _make(root, kind):
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
     base = root / "base"
     PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="<unk>", eos_token="<eos>").save_pretrained(base)
-    if kind == "olmo3":
+    if kind == "phi3":
+        # the Phi-3 decoder of Phi-4: q / k / v and gate / up are one matrix each
+        from transformers import Phi3Config, Phi3Model
+
+        Phi3Model(Phi3Config(vocab_size=len(vocab), hidden_size=D, intermediate_size=64, num_hidden_layers=NL, num_attention_heads=4, num_key_value_heads=2,
+                             max_position_embeddings=512, original_max_position_embeddings=512, pad_token_id=0, eos_token_id=1, bos_token_id=1)).save_pretrained(base)
+    elif kind in ("olmo3", "olmo3-yarn"):
         # the OLMo-3 decoder: norms after attention and MLP, normalised queries and keys, 3 of 4 layers "sliding"
         from transformers import Olmo3Config, Olmo3Model
 
         cfg = Olmo3Config(vocab_size=len(vocab), hidden_size=D, intermediate_size=64, num_hidden_layers=NL,
                           num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=512, sliding_window=4096,
-                          pad_token_id=0, eos_token_id=1)
+                          pad_token_id=0, eos_token_id=1,
+                          **(dict(layer_types=["sliding_attention", "full_attention"] * (NL // 2),
+                                  rope_scaling=dict(rope_type="yarn", factor=8.0, original_max_position_embeddings=64, beta_fast=32, beta_slow=1,
+                                                    attention_factor=1.2079441541679836)) if kind == "olmo3-yarn" else {}))
         Olmo3Model(cfg).save_pretrained(base)
     elif kind == "qwen3":
         from transformers import Qwen3Config, Qwen3Model
@@ -63,10 +72,10 @@ def _make(root, kind):
         heads[f"{h}.weight"] = torch.randn(18, 2 * len(READ) * D) * 0.2
         heads[f"{h}.bias"] = torch.randn(18) * 0.1
     st.save_file(heads, str(ck / "heads.safetensors"))
-    lora = {}
+    lora, (mod, rows) = {}, ("qkv_proj", 2 * D) if kind == "phi3" else ("q_proj", D)
     for i in range(NL):
-        lora[f"base_model.model.layers.{i}.self_attn.q_proj.lora_A.weight"] = torch.randn(2, D) * 0.3
-        lora[f"base_model.model.layers.{i}.self_attn.q_proj.lora_B.weight"] = torch.randn(D, 2) * 0.3
+        lora[f"base_model.model.layers.{i}.self_attn.{mod}.lora_A.weight"] = torch.randn(2, D) * 0.3
+        lora[f"base_model.model.layers.{i}.self_attn.{mod}.lora_B.weight"] = torch.randn(rows, 2) * 0.3
     st.save_file(lora, str(ck / "adapter" / "adapter_model.safetensors"))
     rng = np.random.default_rng(0)
     texts = [" ".join(f"w{rng.integers(60)}" for _ in range(rng.integers(3, 16))) for _ in range(23)]

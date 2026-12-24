@@ -24,6 +24,10 @@ BASES = {
                {"max_pass_len": 448}),
     "q14": ("stupidxie/ntl-v24-assets", "cluster_q14_soup_v20_v18r_final/cluster_q14_soup_v20_v18r_final",
             "qwen-lm/qwen-3/Transformers/14b-base/1", "/14b-base/", 0.69, {"rows": 8}),
+    "phi4": ("stupidxie/ntl-v24-assets", "cluster_phi4_soup3_v22_v18r12_final/cluster_phi4_soup3_v22_v18r12_final",
+             "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1", "/nyxkrage-uploaded/", 0.70, {"rows": 8, "max_pass_len": 448}),
+    "olmo": ("stupidxie/ntl-v24-assets", "cluster_olmo32b_v22clean_448_final/cluster_olmo32b_v22clean_448_final",
+             "esthermaria/olmo-3-1-32b-instruct/Transformers/32b-instruct-bf16/1", "/32b-instruct-bf16/", 0.60, {"max_pass_len": 448}),
 }
 ADISAK, BARNEY = "adisak/name-that-llm-generated-passages-18-models", "markbarney/ntl-matched-passages-five-models-1k"
 # sources published after the readers' own pool (their v20 pool dates from the first days of December)

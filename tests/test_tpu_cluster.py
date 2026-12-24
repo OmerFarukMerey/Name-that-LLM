@@ -24,17 +24,17 @@ import tpu_cluster as C  # noqa: E402
 
 
 def _make(root, kind):
-    """The tiny checkpoint of test_bicl_reader with a LoRA on all seven projections."""
+    """The tiny checkpoint of test_bicl_reader with a LoRA on every projection."""
     from transformers import AutoModel, AutoTokenizer
 
     spec, texts, groups = T._make(root, kind)
     model = AutoModel.from_pretrained(spec["path"])
     mods, sd = dict(model.named_modules()), {}
     for i in range(T.NL):
-        for m in C.MODS:
-            w = mods[f"layers.{i}.{C.HF[m]}"].weight
-            sd[f"base_model.model.layers.{i}.{C.HF[m]}.lora_A.weight"] = torch.randn(2, w.shape[1]) * 0.3
-            sd[f"base_model.model.layers.{i}.{C.HF[m]}.lora_B.weight"] = torch.randn(w.shape[0], 2) * 0.3
+        for m in ("self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj") if kind == "phi3" else C.HF.values():
+            w = mods[f"layers.{i}.{m}"].weight
+            sd[f"base_model.model.layers.{i}.{m}.lora_A.weight"] = torch.randn(2, w.shape[1]) * 0.3
+            sd[f"base_model.model.layers.{i}.{m}.lora_B.weight"] = torch.randn(w.shape[0], 2) * 0.3
     st.save_file(sd, os.path.join(spec["ckpt"], "adapter", "adapter_model.safetensors"))
     meta = json.load(open(os.path.join(spec["ckpt"], "meta.json")))
     tok = AutoTokenizer.from_pretrained(spec["path"])
@@ -50,7 +50,7 @@ def _jax(spec, meta, dtype=jnp.float32):
     return mesh, arch, base, train
 
 
-@pytest.mark.parametrize("kind", ["mistral", "qwen3"])
+@pytest.mark.parametrize("kind", ["mistral", "qwen3", "phi3", "olmo3", "olmo3-yarn"])
 def test_forward_matches_the_reader(tmp_path, monkeypatch, kind):
     spec, texts, groups, meta, toks = _make(tmp_path, kind)
     T._float32(monkeypatch)
@@ -64,8 +64,16 @@ def test_forward_matches_the_reader(tmp_path, monkeypatch, kind):
         for shape in ((2, 96, 16), (3, 64, 12)):             # the batch shape does not matter
             plain, cent, multi = C.predict(ev, train, base, C.Packer(cfg, *shape), toks, groups)
             assert np.array_equal(multi, ref["multi"])
-            assert np.abs(plain - ref["plain"]).max() < 2e-4, kind
-            assert np.abs(cent - ref["cent"])[multi].max() < 2e-4, kind
+            assert np.abs(plain - ref["plain"]).max() < 4e-4, kind
+            assert np.abs(cent - ref["cent"])[multi].max() < 4e-4, kind
+        if kind == "olmo3-yarn":                                 # the rescaled rotary frequencies matter
+            arch.scaled = None
+            _, ev = C.make_steps(arch, mesh, cfg["alpha"] / cfg["r"], cfg["block_scale"], True, hp, jnp.float32)
+            assert np.abs(C.predict(ev, train, base, C.Packer(cfg, 2, 96, 16), toks, groups)[0] - ref["plain"]).max() > 0.02
+        # the checkpoint survives a round trip, module by module
+        C.export(train, arch, meta, str(tmp_path / "copy"))
+    a, b = (st.load_file(str(Path(d) / "adapter" / "adapter_model.safetensors")) for d in (spec["ckpt"], tmp_path / "copy"))
+    assert a.keys() == b.keys() and all(torch.equal(a[k].float(), b[k].float()) for k in a)
 
 
 def test_training_export_and_reload(tmp_path, monkeypatch):

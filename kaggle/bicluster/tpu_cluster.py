@@ -92,17 +92,51 @@ class Shards:
 
 
 # ------------------------------------------------------------------------------------------------------------ the model
+def yarn(theta, dim, c):
+    """Inverse frequencies and attention factor of a "yarn" rope_scaling entry (transformers' _compute_yarn_parameters)."""
+    pos = theta ** (np.arange(0, dim, 2, dtype=np.float64) / dim)
+    at = lambda turns: dim * math.log(c["original_max_position_embeddings"] / (turns * 2 * math.pi)) / (2 * math.log(theta))
+    low, high = max(math.floor(at(c.get("beta_fast") or 32)), 0), min(math.ceil(at(c.get("beta_slow") or 1)), dim - 1)
+    keep = 1 - np.clip((np.arange(dim // 2) - low) / (high - low if high > low else 0.001), 0, 1)
+    f = c.get("attention_factor")
+    return 1 / (c["factor"] * pos) * (1 - keep) + 1 / pos * keep, f if f is not None else 0.1 * math.log(c["factor"]) + 1.0
+
+
 class Arch:
+    """The four decoders in use. mistral and qwen3: pre-norm, separate matrices (qwen3 normalises queries and keys per head).
+    phi3: the same with q / k / v and gate / up fused into one matrix each, so their LoRA shares its A. olmo3: norms after
+    attention and MLP instead of before, queries and keys normalised over all heads, the full-attention layers with
+    rescaled rotary frequencies (their sliding window of 4,096 tokens never binds here)."""
+
     def __init__(self, base, read_layers):
         c = json.load(open(os.path.join(base, "config.json")))
-        assert c["model_type"] in ("mistral", "qwen3"), c["model_type"]
+        self.kind = c["model_type"]
+        assert self.kind in ("mistral", "qwen3", "phi3", "olmo3"), self.kind
         self.D, self.NL = c["hidden_size"], c["num_hidden_layers"]
         self.H, self.K = c["num_attention_heads"], c["num_key_value_heads"]
         self.hd = c.get("head_dim") or self.D // self.H
         self.F, self.V = c["intermediate_size"], c["vocab_size"]
         self.eps = c["rms_norm_eps"]
-        self.theta = float(c.get("rope_theta") or (c.get("rope_parameters") or c.get("rope_scaling") or {}).get("rope_theta"))
-        self.qk_norm = c["model_type"] == "qwen3"
+        par = c.get("rope_parameters") or {}
+        scaling = c.get("rope_scaling") or {}
+        if "full_attention" in par:                              # one entry per kind of layer (transformers 5)
+            scaling, par = par["full_attention"], par["sliding_attention"]
+        elif par.get("rope_type", "default") != "default":
+            scaling = par
+        self.theta = float(c.get("rope_theta") or par.get("rope_theta") or scaling.get("rope_theta"))
+        assert float(c.get("partial_rotary_factor") or 1.0) == 1.0
+        self.qk_norm = self.kind in ("qwen3", "olmo3")
+        self.post_norm = self.kind == "olmo3"
+        self.scaled = None                                       # (inverse frequencies, factor) of the full-attention layers
+        if self.kind == "olmo3":
+            self.full = [t == "full_attention" for t in c["layer_types"]]
+            if scaling.get("rope_type", "default") == "yarn":
+                self.scaled = yarn(self.theta, self.hd, scaling)
+            else:
+                assert scaling.get("rope_type", "default") == "default", scaling
+        else:
+            assert scaling.get("rope_type", scaling.get("type", "default")) == "default", scaling
+        self.share = {"k": "q", "v": "q", "up": "gate"} if self.kind == "phi3" else {}         # whose LoRA A a matrix uses
         self.read = list(read_layers)
         assert self.read[-1] == self.NL and self.read == sorted(self.read)
         self.groups = list(zip([0] + self.read[:-1], self.read))        # layers [a, b) end at read depth b
@@ -111,6 +145,14 @@ class Arch:
         q, k = self.H * self.hd, self.K * self.hd
         return {"q": (q, self.D), "k": (k, self.D), "v": (k, self.D), "o": (self.D, q),
                 "gate": (self.F, self.D), "up": (self.F, self.D), "down": (self.D, self.F)}[m]
+
+    def where(self, m):
+        """The module of the checkpoint that holds matrix m, and m's rows in it."""
+        if self.kind != "phi3" or m in ROW_PARALLEL:
+            return HF[m], slice(None)
+        parts = ("q", "k", "v") if m in ("q", "k", "v") else ("gate", "up")
+        at = sum(self.shape(x)[0] for x in parts[: parts.index(m)])
+        return ("self_attn.qkv_proj" if m in ("q", "k", "v") else "mlp.gate_up_proj"), slice(at, at + self.shape(m)[0])
 
 
 def spec_w(m):          # stacked weights (n, out, in)
@@ -131,15 +173,19 @@ def load_base(shards, arch, mesh, dtype=bf16):
         g = {}
         for m in MODS:
             with ThreadPoolExecutor(8) as ex:
-                part = list(ex.map(lambda i: cast(shards.get(f"{pre}layers.{i}.{HF[m]}.weight")), range(a, b)))
+                name, rows = arch.where(m)
+                part = list(ex.map(lambda i: cast(shards.get(f"{pre}layers.{i}.{name}.weight")[rows]), range(a, b)))
             assert part[0].shape == arch.shape(m), (m, part[0].shape, arch.shape(m))
             g[m] = put(np.stack(part), spec_w(m))
             del part
-        for k, n in (("ln1", "input_layernorm"), ("ln2", "post_attention_layernorm")):
+        for k, n in ((("ln1", "post_attention_layernorm"), ("ln2", "post_feedforward_layernorm")) if arch.post_norm else
+                     (("ln1", "input_layernorm"), ("ln2", "post_attention_layernorm"))):
             g[k] = put(np.stack([shards.get(f"{pre}layers.{i}.{n}.weight").astype(np.float32) for i in range(a, b)]), P())
         if arch.qk_norm:
             for k, n in (("qn", "q_norm"), ("kn", "k_norm")):
                 g[k] = put(np.stack([shards.get(f"{pre}layers.{i}.self_attn.{n}.weight").astype(np.float32) for i in range(a, b)]), P())
+        if arch.scaled:
+            g["full"] = put(np.array(arch.full[a:b], np.float32), P())
         base["groups"].append(g)
     return base
 
@@ -155,8 +201,10 @@ def load_trainable(ckpt, arch, mesh):
         g = {}
         for m in MODS:
             sa, sb = spec_ab(m)
-            g[m] = {"A": put(np.stack([f32(f"layers.{i}.{HF[m]}.lora_A.weight") for i in range(a, b)]), sa),
-                    "B": put(np.stack([f32(f"layers.{i}.{HF[m]}.lora_B.weight") for i in range(a, b)]), sb)}
+            name, rows = arch.where(m)
+            g[m] = {"B": put(np.stack([f32(f"layers.{i}.{name}.lora_B.weight")[rows] for i in range(a, b)]), sb)}
+            if m not in arch.share:
+                g[m]["A"] = put(np.stack([f32(f"layers.{i}.{name}.lora_A.weight") for i in range(a, b)]), sa)
         lora.append(g)
     h = Shards(ckpt)
     n = len(arch.read)
@@ -176,9 +224,12 @@ def forward(base, train, batch, arch, scale, block_scale, dtype=bf16):
     """Pooled features Z (slots, 2 * depths * D) in fp32: the <eos> blocks, then the mean blocks."""
     ids, pos, seg = batch["ids"], batch["pos"], batch["seg"]
     B, L = ids.shape
-    inv = 1.0 / (arch.theta ** (jnp.arange(0, arch.hd, 2, dtype=jnp.float32) / arch.hd))
-    ang = pos[..., None].astype(jnp.float32) * inv
-    cos, sin = jnp.cos(ang)[:, :, None, :], jnp.sin(ang)[:, :, None, :]
+    def waves(inv, factor=1.0):
+        ang = pos[..., None].astype(jnp.float32) * jnp.asarray(inv, jnp.float32)
+        return jnp.stack([jnp.cos(ang), jnp.sin(ang)])[:, :, :, None, :] * factor
+
+    plain = waves(1.0 / (arch.theta ** (np.arange(0, arch.hd, 2) / arch.hd)))
+    full = waves(*arch.scaled) if arch.scaled else None
     mask = (seg[:, None, :] == seg[:, :, None])[:, None, None]               # (B, 1, 1, L, L)
     shard = lambda x: jax.lax.with_sharding_constraint(x, P(None, None, "m"))
 
@@ -187,26 +238,30 @@ def forward(base, train, batch, arch, scale, block_scale, dtype=bf16):
         z = jnp.einsum("bli,ri->blr", x, ab["A"].astype(dtype))
         return y + scale * jnp.einsum("blr,or->blo", z, ab["B"].astype(dtype))
 
-    def rope(x):
+    def rope(x, w):
+        cos, sin = w
         x1, x2 = jnp.split(x.astype(jnp.float32), 2, -1)
         return jnp.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1).astype(dtype)
 
     def layer(x, pl):
         p, l = pl
-        h = rms(x, p["ln1"], arch.eps).astype(dtype)
-        q = dense(h, p["q"], l["q"]).reshape(B, L, arch.H, arch.hd)
-        k = dense(h, p["k"], l["k"]).reshape(B, L, arch.K, arch.hd)
-        v = dense(h, p["v"], l["v"]).reshape(B, L, arch.K, arch.hd)
-        if arch.qk_norm:
+        l = {m: {"A": l[arch.share.get(m, m)]["A"], "B": l[m]["B"]} for m in MODS}
+        h = x if arch.post_norm else rms(x, p["ln1"], arch.eps).astype(dtype)
+        q, k, v = (dense(h, p[m], l[m]) for m in ("q", "k", "v"))
+        if arch.qk_norm and arch.post_norm:                      # over all heads together
             q, k = rms(q, p["qn"], arch.eps).astype(dtype), rms(k, p["kn"], arch.eps).astype(dtype)
-        q, k = rope(q).reshape(B, L, arch.K, arch.H // arch.K, arch.hd), rope(k)
+        q, k, v = q.reshape(B, L, arch.H, arch.hd), k.reshape(B, L, arch.K, arch.hd), v.reshape(B, L, arch.K, arch.hd)
+        if arch.qk_norm and not arch.post_norm:                  # per head
+            q, k = rms(q, p["qn"], arch.eps).astype(dtype), rms(k, p["kn"], arch.eps).astype(dtype)
+        w = plain if full is None else jnp.where(p["full"] > 0, full, plain)
+        q, k = rope(q, w).reshape(B, L, arch.K, arch.H // arch.K, arch.hd), rope(k, w)
         s = jnp.einsum("bqkgd,bskd->bkgqs", q, k).astype(jnp.float32) / math.sqrt(arch.hd)
         s = jax.nn.softmax(jnp.where(mask, s, -1e30), -1).astype(dtype)
-        o = jnp.einsum("bkgqs,bskd->bqkgd", s, v).reshape(B, L, arch.H * arch.hd)
-        x = shard(x + dense(o, p["o"], l["o"]))
-        h = rms(x, p["ln2"], arch.eps).astype(dtype)
-        h = jax.nn.silu(dense(h, p["gate"], l["gate"])) * dense(h, p["up"], l["up"])
-        return shard(x + dense(h, p["down"], l["down"])), None
+        o = dense(jnp.einsum("bkgqs,bskd->bqkgd", s, v).reshape(B, L, arch.H * arch.hd), p["o"], l["o"])
+        x = shard(x + (rms(o, p["ln1"], arch.eps).astype(dtype) if arch.post_norm else o))
+        h = x if arch.post_norm else rms(x, p["ln2"], arch.eps).astype(dtype)
+        h = dense(jax.nn.silu(dense(h, p["gate"], l["gate"])) * dense(h, p["up"], l["up"]), p["down"], l["down"])
+        return shard(x + (rms(h, p["ln2"], arch.eps).astype(dtype) if arch.post_norm else h)), None
 
     step = jax.checkpoint(layer, prevent_cse=False)
     x = shard(base["embed"][ids].astype(dtype))
@@ -478,11 +533,14 @@ def export(train, arch, cfg_dir_meta, out, dtype=np.float32):
     os.makedirs(os.path.join(out, "adapter"), exist_ok=True)
     sd = {}
     for (a, b), g in zip(arch.groups, train["lora"]):
+        host = {m: {k: np.asarray(jax.device_get(v)).astype(dtype) for k, v in g[m].items()} for m in MODS}
         for m in MODS:
-            A, Bm = np.asarray(jax.device_get(g[m]["A"])), np.asarray(jax.device_get(g[m]["B"]))
+            if m in arch.share:
+                continue                                         # written with the matrix it is fused with
+            fused = np.concatenate([host[x]["B"] for x in (m, *(y for y in MODS if arch.share.get(y) == m))], 1)
             for i in range(a, b):
-                n = f"base_model.model.layers.{i}.{HF[m]}"
-                sd[n + ".lora_A.weight"], sd[n + ".lora_B.weight"] = np.ascontiguousarray(A[i - a].astype(dtype)), np.ascontiguousarray(Bm[i - a].astype(dtype))
+                n = f"base_model.model.layers.{i}.{arch.where(m)[0]}"
+                sd[n + ".lora_A.weight"], sd[n + ".lora_B.weight"] = np.ascontiguousarray(host[m]["A"][i - a]), np.ascontiguousarray(fused[i - a])
     assert all(np.isfinite(v).all() for v in sd.values()), "non-finite adapter"
     save_file(sd, os.path.join(out, "adapter", "adapter_model.safetensors"))
     h = {k: np.asarray(jax.device_get(v)).astype(np.float32) for k, v in train["heads"].items()}

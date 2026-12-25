@@ -32,6 +32,8 @@ def _make(root, kind):
     mods, sd = dict(model.named_modules()), {}
     for i in range(T.NL):
         for m in ("self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj") if kind == "phi3" else C.HF.values():
+            if kind == "gemma4" and f"layers.{i}.{m}" not in mods:
+                continue                                            # a global layer has no v_proj
             w = mods[f"layers.{i}.{m}"].weight
             sd[f"base_model.model.layers.{i}.{m}.lora_A.weight"] = torch.randn(2, w.shape[1]) * 0.3
             sd[f"base_model.model.layers.{i}.{m}.lora_B.weight"] = torch.randn(w.shape[0], 2) * 0.3
@@ -50,7 +52,10 @@ def _jax(spec, meta, dtype=jnp.float32):
     return mesh, arch, base, train
 
 
-@pytest.mark.parametrize("kind", ["mistral", "qwen3", "phi3", "olmo3", "olmo3-yarn"])
+GEMMA = pytest.param("gemma4", marks=pytest.mark.skipif(not __import__("importlib").util.find_spec("transformers.models.gemma4"), reason="transformers 5"))
+
+
+@pytest.mark.parametrize("kind", ["mistral", "qwen3", "phi3", "olmo3", "olmo3-yarn", GEMMA])
 def test_forward_matches_the_reader(tmp_path, monkeypatch, kind):
     spec, texts, groups, meta, toks = _make(tmp_path, kind)
     T._float32(monkeypatch)

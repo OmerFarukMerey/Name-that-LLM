@@ -26,6 +26,8 @@ BASES = {
             "qwen-lm/qwen-3/Transformers/14b-base/1", "/14b-base/", 0.69, {"rows": 8}),
     "phi4": ("stupidxie/ntl-v24-assets", "cluster_phi4_soup3_v22_v18r12_final/cluster_phi4_soup3_v22_v18r12_final",
              "jagatkiran/microsoft-phi-4/Transformers/nyxkrage-uploaded/1", "/nyxkrage-uploaded/", 0.70, {"rows": 8, "max_pass_len": 448}),
+    "gemma": ("stupidxie/ntl-v24-assets", "cluster_gemma4_31b_soup3_v21r_final/cluster_gemma4_31b_soup3_v21r_final",
+              "google/gemma-4/Transformers/gemma-4-31b/1", "/gemma-4-31b/", 0.60, {"max_pass_len": 448}),
     "olmo": ("stupidxie/ntl-v24-assets", "cluster_olmo32b_v22clean_448_final/cluster_olmo32b_v22clean_448_final",
              "esthermaria/olmo-3-1-32b-instruct/Transformers/32b-instruct-bf16/1", "/32b-instruct-bf16/", 0.60, {"max_pass_len": 448}),
 }
@@ -111,18 +113,25 @@ for args in [r for r in runs if r.get("cpu_test") and not r.get("hybrid")]:     
     from safetensors.torch import save_file
     from transformers import MistralConfig, MistralModel
     torch.manual_seed(0)
-    cfg = json.load(open(args["base"] + "/config.json"))
-    MistralModel(MistralConfig(vocab_size=cfg["vocab_size"], hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=8,
-                               num_key_value_heads=8, head_dim=8, rope_theta=10000.0)).save_pretrained("/kaggle/temp/tiny-" + args["tag"])
+    cfg = json.load(open(args["base"] + "/config.json")); cfg = cfg.get("text_config") or cfg
+    if cfg["model_type"] == "gemma4_text":
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextConfig, Gemma4TextModel
+        tiny = Gemma4TextModel(Gemma4TextConfig(
+            vocab_size=cfg["vocab_size"], hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=8, num_key_value_heads=4, num_global_key_value_heads=2, head_dim=8, global_head_dim=16,
+            attention_k_eq_v=True, hidden_size_per_layer_input=0, num_kv_shared_layers=0, enable_moe_block=False, sliding_window=1024, layer_types=["sliding_attention", "full_attention"] * 2,
+            rope_parameters=cfg["rope_parameters"], pad_token_id=0))
+    else:
+        tiny = MistralModel(MistralConfig(vocab_size=cfg["vocab_size"], hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=8,
+                                          num_key_value_heads=8, head_dim=8, rope_theta=10000.0))
+    tiny.save_pretrained("/kaggle/temp/tiny-" + args["tag"])
     shutil.copy(args["base"] + "/tokenizer.json", "/kaggle/temp/tiny-" + args["tag"] + "/tokenizer.json")
     meta = json.load(open(args["ckpt"] + "/meta.json"))
     meta["cfg"].update(layers=[1, 2, 4], r=4, alpha=4)
     os.makedirs("/kaggle/temp/ck-" + args["tag"] + "/adapter", exist_ok=True)
     json.dump(meta, open("/kaggle/temp/ck-" + args["tag"] + "/meta.json", "w"))
-    dims = {"self_attn.q_proj": (64, 64), "self_attn.k_proj": (64, 64), "self_attn.v_proj": (64, 64), "self_attn.o_proj": (64, 64),
-            "mlp.gate_proj": (128, 64), "mlp.up_proj": (128, 64), "mlp.down_proj": (64, 128)}
-    save_file({f"base_model.model.layers.{i}.{m}.lora_{x}.weight": torch.randn(*((4, b) if x == "A" else (a, 4))) * 0.05
-               for i in range(4) for m, (a, b) in dims.items() for x in "AB"}, "/kaggle/temp/ck-" + args["tag"] + "/adapter/adapter_model.safetensors")
+    dims = {n: tuple(m.weight.shape) for n, m in tiny.named_modules() if isinstance(m, torch.nn.Linear)}
+    save_file({f"base_model.model.{n}.lora_{x}.weight": torch.randn(*((4, b) if x == "A" else (a, 4))) * 0.05
+               for n, (a, b) in dims.items() for x in "AB"}, "/kaggle/temp/ck-" + args["tag"] + "/adapter/adapter_model.safetensors")
     h = {f"{k}_norms.{i}.{w}": torch.full((64,), 1.0 if w == "weight" else 0.0) for k in ("eos", "mean") for i in range(3) for w in ("weight", "bias")}
     h.update({f"{k}.weight": torch.randn(18, 384) * 0.01 for k in ("plain", "centered")}, **{f"{k}.bias": torch.zeros(18) for k in ("plain", "centered")})
     save_file(h, "/kaggle/temp/ck-" + args["tag"] + "/heads.safetensors")

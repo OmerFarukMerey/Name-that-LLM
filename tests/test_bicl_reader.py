@@ -49,6 +49,21 @@ def _make(root, kind):
                                   rope_scaling=dict(rope_type="yarn", factor=8.0, original_max_position_embeddings=64, beta_fast=32, beta_slow=1,
                                                     attention_factor=1.2079441541679836)) if kind == "olmo3-yarn" else {}))
         Olmo3Model(cfg).save_pretrained(base)
+    elif kind == "gemma4":
+        # Gemma-4's text decoder: layers of two shapes, keys that are the values too in the global ones, a factor on every layer's output
+        from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
+
+        m = Gemma4TextModel(Gemma4TextConfig(
+            vocab_size=len(vocab), hidden_size=D, intermediate_size=64, num_hidden_layers=NL, num_attention_heads=8, num_key_value_heads=4, num_global_key_value_heads=2, head_dim=8,
+            global_head_dim=16, attention_k_eq_v=True, hidden_size_per_layer_input=0, num_kv_shared_layers=0, enable_moe_block=False, sliding_window=1024, max_position_embeddings=512,
+            layer_types=["sliding_attention", "full_attention"] * (NL // 2), pad_token_id=0, eos_token_id=1, bos_token_id=1,
+            rope_parameters=dict(full_attention=dict(partial_rotary_factor=0.25, rope_theta=1000000.0, rope_type="proportional"), sliding_attention=dict(rope_theta=10000.0, rope_type="default"))))
+        for i, layer in enumerate(m.layers):
+            layer.layer_scalar.fill_(0.6 + 0.2 * i)
+            for n in (layer.self_attn.q_norm, layer.self_attn.k_norm, layer.post_attention_layernorm, layer.pre_feedforward_layernorm):
+                n.weight.data = torch.rand_like(n.weight) + 0.5
+        m.save_pretrained(base)
     elif kind == "qwen3":
         from transformers import Qwen3Config, Qwen3Model
 

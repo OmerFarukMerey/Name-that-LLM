@@ -229,8 +229,8 @@ def forward(base, train, batch, arch, scale, block_scale=1.0, dtype=bf16):
         z = jnp.einsum("bli,ri->blr", x, ab["A"].astype(dtype))
         return y + scale * jnp.einsum("blr,or->blo", z, ab["B"].astype(dtype))
 
-    def conv(x, w):         # the last weight belongs to the current token
-        w = w.astype(dtype)
+    def conv(x, w):         # the last weight belongs to the current token; summed in fp32, as the delta rule that follows
+        x = x.astype(jnp.float32)
         return jax.nn.silu(sum(jnp.where(alike[j], back(x, j), 0) * w[:, arch.width - 1 - j] for j in range(arch.width)))
 
     def mlp(x, p, l):

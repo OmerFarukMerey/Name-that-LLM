@@ -493,8 +493,9 @@ FAST27 = '''    try:
         log("two batches at once failed, the plain loop reads:", repr(e)[:300])
 '''
 
-# q38 with twins (exp135): the retrained 27B reader sees labelled answers on the same subject in front of the passages it reads; they are
-# looked up in the index of ntl-twins-index for the family each prompt group goes by in the mix so far. Without them it reads as before.
+# q38 with twins (exp135), own readers with twins (exp141): a reader that was trained with them sees labelled answers on the same subject
+# beside the passages it reads; they are looked up in the index of ntl-twins-index for the family each prompt group goes by in the mix so
+# far. Without them it reads as before.
 REFS_RUNNER = '''        if spec.get("twins_refs"):
             try:
                 import glob
@@ -505,7 +506,8 @@ REFS_RUNNER = '''        if spec.get("twins_refs"):
                 z = z - z.max(1, keepdims=True)
                 z = z - np.log(np.exp(z).sum(1, keepdims=True))
                 z = np.where(read[:, None], (1.0 - a.bicl_share) * np.maximum(z, np.log(1e-15)) + a.bicl_share * lp, z)
-                np.savez(f"{work}/{spec['name']}_guess.npz", rows=_rows, guess=np.array(LABELS)[z.argmax(1)])
+                _todo = _rows if spec.get("open_below") and BICL else np.arange(len(test))
+                np.savez(f"{work}/{spec['name']}_guess.npz", rows=_todo, guess=np.array(LABELS)[z.argmax(1)])
                 _index = os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-index/index/index.json", recursive=True))[0]))
                 subprocess.run([sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "twins_refs.py"), "--query", qpath, "--groups", gpath,
                                 "--guess", f"{work}/{spec['name']}_guess.npz", "--index", _index, "--out", f"{work}/{spec['name']}_refs.npz"], check=True, timeout=1500)
@@ -643,8 +645,9 @@ OWN = '''# readers trained further by us (private kernels, exp106)
 import glob
 for _s in BICL_SPECS:
     if _s["name"] in __OWN__:
-        _k, _d = __OWN__[_s["name"]]
+        _k, _d, _more = __OWN__[_s["name"]]
         _s["ckpt"] = os.path.dirname(sorted(glob.glob(f"/kaggle/input/**/{_k}/{_d}/meta.json", recursive=True))[0])
+        _s.update(_more)
 '''
 
 # Time limits of the stages after the base ensemble (hours since the notebook started). The public line has none: a slow
@@ -733,11 +736,14 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         a = '"bicl_worker.py"),'
         assert runner.count(a) == 1
         runner = runner.replace(a, 'spec.get("worker", "bicl_worker.py")),')
-        if q38.get("twins"):
-            assert open_below and not split_above and '["--plan"' not in runner
-            a = """            cmd += ["--rows", f"{work}/{spec['name']}_rows.npy"]\n    if os.path.exists(out):\n"""
-            assert runner.count(a) == 1
-            runner = runner.replace(a, a[:a.index("    if os.path.exists")] + REFS_RUNNER + a[a.index("    if os.path.exists"):])
+    # own: {"bicl_mistral": "<kernel>:<folder>"} or {"bicl_mistral": {"from": "<kernel>:<folder>", "twins": true, "shown_w": .., "shown_only": .., "most": ..}}
+    own = {k: dict(v) if isinstance(v, dict) else {"from": v} for k, v in (own or {}).items()}
+    looked_up = bool(q38 and q38.get("twins")) or any(v.get("twins") for v in own.values())
+    if looked_up:
+        assert open_below and not split_above and '["--plan"' not in runner
+        a = """            cmd += ["--rows", f"{work}/{spec['name']}_rows.npy"]\n    if os.path.exists(out):\n"""
+        assert runner.count(a) == 1
+        runner = runner.replace(a, a[:a.index("    if os.path.exists")] + REFS_RUNNER + a[a.index("    if os.path.exists"):])
     if stack:
         a = "P = bicl_distinct(bicl_family(bicl_mix(blend(LP))))\n"
         fitted = json.dumps(json.loads(Path(stack).read_text(encoding="utf-8")), separators=(",", ":"))
@@ -837,7 +843,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         assert set(own) <= set(readers)
         a = "for _s in BICL_SPECS:\n    assert os.path.isfile("
         assert specs.count(a) == 1
-        specs = specs.replace(a, OWN.replace("__OWN__", repr({k: tuple(v.split(":")) for k, v in own.items()})) + a)
+        more = lambda v: dict(twins_refs=True, **{k: v[k] for k in ("shown_w", "shown_only", "most") if k in v}) if v.get("twins") else {}
+        specs = specs.replace(a, OWN.replace("__OWN__", repr({k: (*v["from"].split(":"), more(v)) for k, v in own.items()})) + a)
     smoke_cell = SMOKE
     if smoke_only:      # the commit run exercises these readers only (the others ran in earlier commits)
         a = '        if _spec.get("family"):\n'
@@ -865,7 +872,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
     after_run += [code(SMOKE_TWINS.replace("__WHICH__", twins.get("which", "trees")))] if twins else []
     learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
-    learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py", "twins_refs.py")] if twins or (q38 and q38.get("twins")) else []
+    learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py", "twins_refs.py")] if twins or looked_up else []
     learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 or fast27 else []
     inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
     if fast27:
@@ -924,10 +931,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + [KIMI_TRAIN_KERNEL]
     if q38:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
-    if twins or (q38 and q38.get("twins")):
+    if twins or looked_up:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"] + (["omerfarukmerey/ntl-twins-model"] if twins and twins.get("which") == "family" else [])
     if own:
-        m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + v.split(":")[0] for v in own.values()})
+        m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + (v["from"] if isinstance(v, dict) else v).split(":")[0] for v in own.values()})
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
     d = HERE / name

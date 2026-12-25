@@ -541,8 +541,17 @@ TWINS = '''def twins_vote(P, b, which):
         pd.DataFrame({"id": test.id.astype(str).values, "text": test.text.fillna("").values}).to_csv(f"{work}/query.csv", index=False)
         folder = os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-index/index/index.json", recursive=True))[0]))
         gc.collect()
-        subprocess.run([sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "twins_worker.py"), "--query", f"{work}/query.csv",
-                        "--index", folder, "--out", f"{work}/twins.npz", "--which", which], check=True, timeout=2400)
+        cmd = [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "twins_worker.py"), "--query", f"{work}/query.csv",
+               "--index", folder, "--out", f"{work}/twins.npz", "--which"]
+        if which == "family":           # the model of a kernel of its own (ntl-twins-model); without it the index's own model votes
+            try:
+                own = os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-model/trees_family.txt", recursive=True))[0])
+                subprocess.run(cmd + ["family", "--model", own], check=True, timeout=2400)
+            except Exception as _e:  # noqa: BLE001
+                log("the family model failed, the index's own model votes:", repr(_e)[:200])
+                which = "both"
+        if which != "family":
+            subprocess.run(cmd + [which], check=True, timeout=2400)
         z = np.load(f"{work}/twins.npz", allow_pickle=False)
         assert z["ids"].astype(str).tolist() == test.id.astype(str).tolist() and z["labels"].astype(str).tolist() == list(LABELS)
         assert z["z"].shape == P.shape and np.isfinite(z["z"]).all()
@@ -565,7 +574,8 @@ if FAST_COMMIT:
     os.makedirs("/kaggle/temp/twins-smoke", exist_ok=True)
     _tr[["id", "text"]].to_csv("/kaggle/temp/twins-smoke/query.csv", index=False)
     _f = os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-index/index/index.json", recursive=True))[0]))
-    subprocess.run([sys.executable, "-u", "twins_worker.py", "--query", "/kaggle/temp/twins-smoke/query.csv", "--index", _f, "--out", "/kaggle/temp/twins-smoke/out.npz", "--which", "__WHICH__"], check=True)
+    _own = ["--model", os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-model/trees_family.txt", recursive=True))[0])] if "__WHICH__" == "family" else []
+    subprocess.run([sys.executable, "-u", "twins_worker.py", "--query", "/kaggle/temp/twins-smoke/query.csv", "--index", _f, "--out", "/kaggle/temp/twins-smoke/out.npz", "--which", "__WHICH__"] + _own, check=True)
     _z = np.load("/kaggle/temp/twins-smoke/out.npz", allow_pickle=False)
     _lab = _z["labels"].astype(str)
     _acc = float((_lab[_z["z"].argmax(1)] == _tr.model.to_numpy()).mean())
@@ -915,7 +925,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     if q38:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
     if twins or (q38 and q38.get("twins")):
-        m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"]
+        m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"] + (["omerfarukmerey/ntl-twins-model"] if twins and twins.get("which") == "family" else [])
     if own:
         m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + v.split(":")[0] for v in own.values()})
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:

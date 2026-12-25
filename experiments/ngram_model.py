@@ -130,7 +130,7 @@ def fit(X, y, u, panel, code, lam=1.0, share=0.3, lr=0.05, epochs=6, seed=0, row
     """X: (ptr, idx, val, columns). lam: penalty in units of one average passage. Returns W, b (the mean of the last `tail` passes)."""
     ptr, idx, val, F = X
     rows = np.arange(len(ptr) - 1) if rows is None else rows
-    df = np.bincount(idx, minlength=F) if len(rows) == len(ptr) - 1 else touched(rows, ptr, idx, F)
+    df = columns(np.asarray(rows, np.int64), ptr, idx, val, F)[0]
     decay = (lam / np.maximum(df, 1)).astype(np.float32)
     W, H, b = np.zeros((F, panel.shape[1]), np.float32), np.full((F, panel.shape[1]), 1e-6, np.float32), np.zeros(panel.shape[1], np.float32)
     rng, mean = np.random.default_rng(seed), None
@@ -145,9 +145,29 @@ def fit(X, y, u, panel, code, lam=1.0, share=0.3, lr=0.05, epochs=6, seed=0, row
     return mean
 
 
-def touched(rows, ptr, idx, F):
-    df = np.zeros(F, np.int64)
-    for i in range(0, len(rows), 50000):
-        r = rows[i : i + 50000]
-        df += np.bincount(np.concatenate([idx[ptr[k]:ptr[k + 1]] for k in r]), minlength=F)
-    return df
+@njit(cache=True)
+def columns(rows, ptr, idx, val, F):
+    """Passages and sum of squared values per column over the given rows. (np.bincount would copy the billion indices to 64 bit.)"""
+    n, s = np.zeros(F, np.int64), np.zeros(F, np.float64)
+    for i in rows:
+        for k in range(ptr[i], ptr[i + 1]):
+            n[idx[k]] += 1
+            s[idx[k]] += val[k] * val[k]
+    return n, s
+
+
+def guard(limit_gb=17.0):
+    """Ends this process before the machine starts to swap (24 GB; other jobs run on it)."""
+    import os
+    import resource
+    import threading
+    import time
+
+    def watch():
+        while True:
+            if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e9 > limit_gb:         # bytes on macOS
+                print(f"MEMORY GUARD: more than {limit_gb} GB in use, stopping", flush=True)
+                os._exit(9)
+            time.sleep(0.5)
+
+    threading.Thread(target=watch, daemon=True).start()

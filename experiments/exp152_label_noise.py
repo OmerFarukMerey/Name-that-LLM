@@ -26,6 +26,7 @@ def lsm(z):
 
 
 if __name__ == "__main__":
+    M.guard()
     S, what = Path(sys.argv[1]) / "ngram", sys.argv[2]
     T0 = time.time()
     say = lambda *a: print(f"[{time.time() - T0:6.0f}s]", *a, flush=True)

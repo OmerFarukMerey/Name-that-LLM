@@ -15,6 +15,7 @@ import exp150_ngram_data as N
 import ngram_model as M
 
 if __name__ == "__main__":
+    M.guard()
     S = Path(sys.argv[1]) / "ngram"
     views, part, runs = sys.argv[2].split(","), float(sys.argv[3]), json.loads(sys.argv[4])
     T0 = time.time()

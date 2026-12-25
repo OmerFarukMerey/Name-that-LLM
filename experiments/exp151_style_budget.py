@@ -18,6 +18,7 @@ import exp150_ngram_data as N
 import ngram_model as M
 
 if __name__ == "__main__":
+    M.guard()
     S = Path(sys.argv[1]) / "ngram"
     budgets, powers, seeds = ([float(v) for v in a.split(",")] for a in sys.argv[2:5])
     T0 = time.time()

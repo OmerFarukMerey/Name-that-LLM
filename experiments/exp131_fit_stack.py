@@ -13,9 +13,11 @@ Writes the fitted parts for kaggle/bicluster/stack_mix.py.
 --style: passages count by how official they look (exp133b), in the fit and in the choice of the penalty.
 --reader <name>=<eval_*.npz of a TPU session>[:plain|alone|shown|both] (may be repeated): retrained readers, see take_in. A new one gets a
 part of its own in front: the passages it did not read fall back to the part without it.
+--lp <name>=<pred_*.npz of exp150b>: a further member of the base blend (the own n-gram model); weight 0 in the hand-set mix.
 """
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -41,7 +43,7 @@ class Data:
     """Terms of the base members and calibrated readers on labelled passages."""
 
     def __init__(self, labels, y, prompt, LP, BICL):
-        self.labels, self.y, self.prompt, self.LP, self.BICL = labels, y, prompt, LP, BICL
+        self.labels, self.y, self.prompt, self.LP, self.BICL, self.extra = labels, y, prompt, LP, BICL, []
         self.cls = np.array(sorted(set(y.tolist())))
 
     @classmethod
@@ -70,10 +72,10 @@ class Data:
 
     def terms(self, readers):
         """[terms, rows, classes] centred over the classes, their names, the submissions' weights."""
-        base = [k for k, v in self.LP.items() if abs(v).max() > 0 and not any(k == d or k.startswith(d + "_") for d in LEAN)]
+        base = [k for k, v in self.LP.items() if abs(v).max() > 0 and k not in self.extra and not any(k == d or k.startswith(d + "_") for d in LEAN)]
         tot = sum(WEIGHTS[n] for n in readers)
-        names = base + [n + h for n in readers for h in ("", "_cent")]
-        w = [0.3 / len(base)] * len(base) + [0.7 * WEIGHTS[n] / tot * c for n in readers for c in (1.0, 0.15)]
+        names = base + self.extra + [n + h for n in readers for h in ("", "_cent")]
+        w = [0.3 / len(base)] * len(base) + [0.0] * len(self.extra) + [0.7 * WEIGHTS[n] / tot * c for n in readers for c in (1.0, 0.15)]
         X = np.stack([M.term(n, self.LP, self.BICL)[0] for n in names])
         return X - X.mean(2, keepdims=True), names, np.array(w)
 
@@ -131,6 +133,18 @@ def take_in(D, ids, specs, rows="stack"):
         else:
             D.BICL[name] = r
             WEIGHTS.setdefault(name, 0.6)
+    return D
+
+
+def add_lp(D, ids, specs, rows="stack"):
+    """specs: ["ngram=<pred_*.npz>", ...]: log-probabilities of a further base member for the given passages."""
+    for s in specs:
+        name, path = s.split("=", 1)
+        with np.load(path, allow_pickle=False) as z:
+            i = pd.Series(range(len(z[rows + "__id"])), index=z[rows + "__id"].astype(str)).loc[ids].to_numpy()
+            assert z["labels"].astype(str).tolist() == list(D.labels)
+            D.LP[name] = F.lsm(z[rows][i].astype(np.float64))
+        D.extra.append(name)
     return D
 
 
@@ -226,6 +240,11 @@ def main():
         i = args.index("--reader")
         new.append(args[i + 1])
         del args[i : i + 2]
+    lps = []
+    while "--lp" in args:
+        i = args.index("--lp")
+        lps.append(args[i + 1])
+        del args[i : i + 2]
     out_file, dirs = sys.argv[1], [a for a in args if a != "--style"]
     D, V = Data.stack(dirs), Data.kirderf()
     ids = pd.read_csv(dirs[0] + "/fresh_truth.csv", dtype={"id": str}).id.tolist()
@@ -234,6 +253,9 @@ def main():
     if new:
         take_in(D, ids, new)
         take_in(V, pd.read_csv(S + "/fe_s3/fresh_truth.csv", dtype={"id": str}).id.tolist(), new, "fresh")
+    if lps:                                                 # kirderf's rows: a fit without his passages, if there is one beside the file
+        add_lp(D, ids, lps)
+        add_lp(V, pd.read_csv(S + "/fe_s3/fresh_truth.csv", dtype={"id": str}).id.tolist(), [re.sub(r"pred_full_\w+\.npz", "pred_nokird_plain.npz", s) for s in lps], "fresh")
     added = [n for n in D.BICL if n not in old]
     readers = old + added
     bs = D.boots()

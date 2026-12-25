@@ -27,6 +27,7 @@ def lsm(z):
 
 
 if __name__ == "__main__":
+    M.guard()
     S, runs = Path(sys.argv[1]) / "ngram", json.loads(sys.argv[2])
     views = ["char", "word", "shape"]
     T0 = time.time()

@@ -23,33 +23,13 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 from scipy import sparse
-from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, HashingVectorizer
 
 import exp134_topic_twins as G
+import ngram_own as OWN
 
 BITS = int(os.environ.get("NGRAM_BITS", 21))
-TOKEN = r"(?u)\b\w+(?:['’]\w+)?\b|[^\w\s]|\n"
-FUNCTION = set(ENGLISH_STOP_WORDS) | set("isn't aren't wasn't don't doesn't didn't can't won't it's that's there's let's i'm you're we're they're i've you've we've they've isn’t aren’t wasn’t don’t doesn’t didn’t can’t won’t it’s that’s there’s let’s i’m you’re we’re they’re".split())
-WORD = re.compile(r"\w+(?:['’]\w+)?")
-
-
-def shape(text):
-    def one(m):
-        w = m[0]
-        low = w.lower()
-        if low in FUNCTION:
-            return w                                                    # with its case: "However" opens a sentence
-        if w[0].isdigit():
-            return "N"
-        end = re.search(r"(ing|tion|ness|able|ment|ic|ly|ed|al|es|er|ous|ive|ity|s)$", low)
-        return ("C" if w[0].isupper() else "w") + (end[1] if end else str(min(4, len(low) // 3)))
-
-    return WORD.sub(one, text)
-
-
-VIEWS = dict(char=dict(analyzer="char_wb", ngram_range=(2, 5), lowercase=False), word=dict(ngram_range=(1, 2), token_pattern=TOKEN), phrase=dict(ngram_range=(3, 4), token_pattern=TOKEN),
-             shape=dict(ngram_range=(1, 5), token_pattern=r"(?u)\b\w+(?:['’]\w+)?\b|[^\w\s]|\n", lowercase=False), mark=dict(ngram_range=(1, 6), token_pattern=r"[^\w\s]|\n|\d+|[A-Z]?w+", lowercase=False),
-             char7=dict(analyzer="char_wb", ngram_range=(6, 7), lowercase=False))
+MORE_VIEWS = dict(OWN.VIEWS, phrase=dict(ngram_range=(3, 4), token_pattern=OWN.TOKEN), mark=dict(ngram_range=(1, 6), token_pattern=r"[^\w\s]|\n|\d+|[A-Z]?w+", lowercase=False),
+                  char7=dict(analyzer="char_wb", ngram_range=(6, 7), lowercase=False))
 
 
 def marks(text):
@@ -58,11 +38,7 @@ def marks(text):
 
 
 def hashed(view, texts):
-    v = HashingVectorizer(n_features=2 ** BITS, alternate_sign=False, norm=None, dtype=np.float32, **VIEWS[view])
-    X = v.transform([shape(t) for t in texts] if view == "shape" else [marks(t) for t in texts] if view == "mark" else texts)
-    X.data = 1 + np.log(X.data)
-    X.sort_indices()
-    return X
+    return OWN.hashed(view, [marks(t) for t in texts] if view == "mark" else texts, BITS, MORE_VIEWS)
 
 
 def features(view, texts, jobs=10):

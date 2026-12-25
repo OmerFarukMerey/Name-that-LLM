@@ -21,6 +21,8 @@ from exp130_new_readers import fit
 S, dirs = sys.argv[1], sys.argv[2:]
 D = E.Data.stack(dirs)
 t = pd.read_csv(dirs[0] + "/fresh_truth.csv", dtype={"id": str})
+st = pd.read_parquet(S + "/extraout/stack_rows.parquet").set_index("id").loc[t.id]
+t["words"], t["group"] = st.text.str.split().str.len().to_numpy(), st["group"].to_numpy()
 u = E.official_likeness(D, t.id.tolist())
 readers = [r for r in ("bicl_phi4", "bicl_q14", "bicl_mistral", "bicl_gemma", "bicl_qwen32", "bicl_olmo") if r in D.BICL]
 X, names, w0 = D.terms(readers)

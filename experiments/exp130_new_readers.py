@@ -34,12 +34,14 @@ def prep(X, labels, idx):
 
 
 def fit(x, y, start, size, lam, nonneg=0, weight=None):
-    k = np.arange(len(y))
-    u = np.ones(len(y)) if weight is None else weight / weight.mean()
+    k, N = np.arange(len(y)), len(y)
+    u = np.ones(N) if weight is None else weight / weight.mean()
+    flat = np.ascontiguousarray(x).reshape(len(x), -1)          # one matrix product instead of a loop over the members
+    truth = (x[:, k, y] * u).sum(1) / N
 
     def fun(w):
-        P = np.exp(F.lsm(np.tensordot(w, x, 1)))
-        g = np.array([(u * ((P * a).sum(1) - a[k, y])).mean() for a in x])
+        P = np.exp(F.lsm((w @ flat).reshape(N, -1)))
+        g = flat @ (u[:, None] * P).ravel() / N - truth
         return -(u * np.log(P[k, y])).mean() + lam * (((w - start) / size) ** 2).sum(), g + 2 * lam * (w - start) / size ** 2
 
     return minimize(fun, start, jac=True, method="L-BFGS-B", bounds=[(0, None)] * nonneg + [(None, None)] * (len(start) - nonneg)).x

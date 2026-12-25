@@ -98,7 +98,7 @@ def build_code(jobs):
     run = B.RUN.replace("JOBS = json.loads('__JOBS__')", "JOBS = json.load(open('jobs_dry.json' if os.environ.get('NTL_DRY') == '1' else 'jobs.json'))")
     run = run.replace("T0 = time.time()\n", "T0 = float(os.environ.get('NTL_T0') or time.time())\n", 1)
     run = run.replace("__PINS__", repr(B.PINS)).replace("__ADISAK__", B.ADISAK).replace("__BARNEY__", B.BARNEY)
-    assert "NTL_DRY" in run and "NTL_T0" in run and "__" not in run.replace("__init__", "").replace("__name__", "")
+    assert "NTL_DRY" in run and "NTL_T0" in run and "__" not in run.replace("__init__", "").replace("__name__", "").replace("__version__", "")
     main = "\n\n".join([B.FRESH.replace("__SEED__", str(B.SEED)), B.PAIRS, run, END])
     compile(main, "main.py", "exec")
     (CODE / "main.py").write_text(main, encoding="utf-8")

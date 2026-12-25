@@ -124,6 +124,14 @@ for args in [r for r in runs if r.get("cpu_test") and not r.get("hybrid")]:     
         tiny = MistralModel(MistralConfig(vocab_size=cfg["vocab_size"], hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=8,
                                           num_key_value_heads=8, head_dim=8, rope_theta=10000.0))
     tiny.save_pretrained("/kaggle/temp/tiny-" + args["tag"])
+    if cfg["model_type"] == "gemma4_text":          # the keys of the real config.json; some versions of transformers save others
+        import transformers
+        file = "/kaggle/temp/tiny-" + args["tag"] + "/config.json"
+        small = {**json.load(open(file)), **{k: cfg[k] for k in ("model_type", "vocab_size", "rope_parameters", "attention_k_eq_v", "enable_moe_block", "hidden_activation", "num_kv_shared_layers", "hidden_size_per_layer_input", "rms_norm_eps")},
+                 "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4, "num_global_key_value_heads": 2, "head_dim": 8, "global_head_dim": 16,
+                 "layer_types": ["sliding_attention", "full_attention"] * 2}
+        json.dump(small, open(file, "w"))
+        say("tiny Gemma by transformers", transformers.__version__, {n: tuple(m.weight.shape) for n, m in tiny.named_modules() if isinstance(m, torch.nn.Linear) and n.startswith(("layers.0.self", "layers.1.self"))})
     shutil.copy(args["base"] + "/tokenizer.json", "/kaggle/temp/tiny-" + args["tag"] + "/tokenizer.json")
     meta = json.load(open(args["ckpt"] + "/meta.json"))
     meta["cfg"].update(layers=[1, 2, 4], r=4, alpha=4)
@@ -183,7 +191,7 @@ def build(tag, suffix="", **over):
     jobs = [[t, BASES[t][0], BASES[t][1], BASES[t][3], {**ARGS, "init_fresh_min": BASES[t][4], **BASES[t][5], **over, "share": s}] for t, s in zip(tags, shares, strict=True)]
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
     run = RUN.replace("__JOBS__", json.dumps(jobs)).replace("__PINS__", repr(PINS)).replace("__ADISAK__", ADISAK).replace("__BARNEY__", BARNEY)
-    assert "__" not in run.replace("__init__", "").replace("__name__", ""), [l for l in run.split("\n") if "__" in l]
+    assert "__" not in run.replace("__init__", "").replace("__name__", "").replace("__version__", ""), [l for l in run.split("\n") if "__" in l]
     cells = [{"cell_type": "markdown", "metadata": {}, "source": f"# {name}\n\nexp106: the Bi-Cluster readers {[BASES[t][1].split('/')[-1] for t in tags]} trained further on "
               "the newest public pool with independently drawn authors, on a TPU v5e-8. Private."},
              code("%%writefile tpu_cluster.py\n" + (HERE / "tpu_cluster.py").read_text(encoding="utf-8")),

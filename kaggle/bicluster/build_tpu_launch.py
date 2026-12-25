@@ -36,9 +36,10 @@ SHOWN = dict(show_p=0.5, show_min=0.15, show_most=4, eval_refs="eval_refs.npz", 
              lr=5e-5, head_lr=1.5e-4, close_lr=3e-5, close_head_lr=1e-4, lr2=1.5e-5, head_lr2=6e-5)
 SESSIONS = {"a": [["q38c", dict(share=1.0, eval_at=[0.5])], ["qwen32", dict(share=0.001, eval_at=[0.5])]],
             "b": [["mistral", dict(SHOWN, share=1.0)], ["gemma", dict(SHOWN, share=1.25)], ["qwen32", dict(SHOWN, share=1.3)], ["phi4", dict(SHOWN, share=0.7)]],
-            # the readers that read 900 (Phi-4, Qwen3-14B) and 500 (Mistral) tokens per second on two T4s, longer each: labelled answers multiply the tokens
+            # fast: the two readers that read 900 tokens per second on two T4s (the large ones 250 to 500, and are no better alone), half a session each:
+            # labelled answers multiply the tokens to read, and every reader gains with the share of the pool it has seen (exp150); Mistral only if both fail
             "on": [["q38d", dict(share=1.0, eval_at=[0.5])], ["phi4", dict(SHOWN, share=0.001)]],
-            "fast": [["phi4", dict(SHOWN, share=1.0)], ["q14", dict(SHOWN, share=1.0)], ["mistral", dict(SHOWN, share=1.15)]]}
+            "fast": [["phi4", dict(SHOWN, share=1.0)], ["q14", dict(SHOWN, share=1.0)], ["mistral", dict(SHOWN, share=0.001)]]}
 # every reader the launcher may be asked for: its checkpoint and its base are attached
 TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo", "gemma"]
 

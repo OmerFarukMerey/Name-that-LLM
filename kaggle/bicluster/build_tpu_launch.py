@@ -28,7 +28,7 @@ CODE = HERE / "ntl-tpu-code"
 OWNER = "omerfarukmerey"
 FILES = ["tpu_cluster.py", "tpu_hybrid.py", "tpu_run.py", "pool_keys.py"]
 DATA = ["more_rows.parquet", "official_folds.json", "style.npz"]        # build_tpu_data.py
-DRY = dict(cpu_test=True, deadline_s=8500, rows=2, stage2_passes=0.1, max_passes=0.002, eval_at=[0.5], init_fresh_min=0, least_s=600)
+DRY = dict(cpu_test=True, deadline_s=8500, rows=2, stage2_passes=0.1, max_passes=0.002, eval_at=[0.5], init_fresh_min=0, least_s=600, close_passages=400, fold_gap=-1)
 # every reader the launcher may be asked for: its checkpoint and its base are attached
 TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo"]
 

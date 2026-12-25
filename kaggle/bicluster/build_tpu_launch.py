@@ -85,7 +85,11 @@ def build_code(jobs):
         out = []
         for tag, own in jobs:
             d, ckpt, _, piece, least, base = B.BASES[tag]
-            out.append([tag, d, ckpt, piece, {**B.ARGS, "init_fresh_min": least, **base, **own, **extra}])
+            a = {**B.ARGS, "init_fresh_min": least, **base, **own, **extra}
+            if extra and len(jobs) > 2:                     # several readers in one rehearsal: a CPU reads the judged sets so slowly that no time is left to train
+                few = {k: ["fresh"] for k in ("init", "mid", "stage1", "close", "soup")}
+                a.update(sets=dict(few, final=["fresh", "pairs"]), shown_sets=dict(final=["fresh"]) if a.get("show_p") else {})
+            out.append([tag, d, ckpt, piece, a])
         return out
 
     CODE.mkdir(exist_ok=True)

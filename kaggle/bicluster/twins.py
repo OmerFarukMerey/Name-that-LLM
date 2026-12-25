@@ -144,17 +144,21 @@ class Index:
         x._where()
         return x
 
-    def pairs(self, texts, top=60, least=0.08, home=None, source=None, log=lambda *a: None):
-        """home / source: per passage the pool prompt and the source it may not look at (for passages of the pool itself)."""
+    def pairs(self, texts, top=60, least=0.08, home=None, source=None, log=lambda *a: None, near=None):
+        """home / source: per passage the pool prompt and the source it may not look at (for passages of the pool itself).
+        near: a function (first passage, last) -> per passage (prompts, closeness), in place of the shared content words (exp143)."""
         texts = pd.Series(list(texts)).astype(str)
-        X = self.topic.transform(texts)
-        T = self.centres.T.tocsr()
+        X = self.topic.transform(texts) if near is None else None
+        T = self.centres.T.tocsr() if near is None else None
         q, row, rank, close = [], [], [], []
         for a in range(0, len(texts), 500):
-            sim = (X[a:a + 500] @ T).tocsr()
-            for i in range(sim.shape[0]):
-                r = sim.getrow(i)
-                c, d = r.indices, r.data
+            sim = (X[a:a + 500] @ T).tocsr() if near is None else near(a, min(a + 500, len(texts)))
+            for i in range(sim.shape[0] if near is None else len(sim)):
+                if near is None:
+                    r = sim.getrow(i)
+                    c, d = r.indices, r.data
+                else:
+                    c, d = sim[i]
                 if home is not None:
                     keep = c != home[a + i]
                     c, d = c[keep], d[keep]

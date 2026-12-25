@@ -1,6 +1,7 @@
 """The topic-twin votes of the test passages (twins.py), in a process of their own: the index takes about 5 GB of memory.
 
     python twins_worker.py --query query.csv --index <folder of ntl-twins-index> --out twins.npz [--which trees|linear|both|family] [--model <folder>]
+        [--ridge <weight> --ridge_top 120 --workers 4]
 
 family: the choice inside a vendor's models from trees fitted for it (ntl-twins-model, its folder as --model; exp134i)
 
@@ -48,6 +49,9 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--which", default="trees")
     p.add_argument("--model", default="")
+    p.add_argument("--ridge", type=float, default=0.0)          # exp140: weight of the classifiers fitted per passage (twins_ridge.py), 0: without
+    p.add_argument("--ridge_top", type=int, default=120)
+    p.add_argument("--workers", type=int, default=4)
     a = p.parse_args()
     q = pd.read_csv(a.query, dtype={"id": str})
     q["text"] = q.text.fillna("").astype(str)
@@ -58,6 +62,17 @@ def main():
     F, names = twins.features(P, len(q), x.labels)
     z = model_scores(a.model or a.index, F.astype(np.float32), names, a.which, x.labels)
     found = F[:, :, names.index("closest")][:, 0]
+    if a.ridge:
+        try:
+            import twins_ridge
+
+            del P
+            r = twins_ridge.scores(x, q.text, top=a.ridge_top, workers=a.workers, log=log)
+            assert r.shape == z.shape and np.isfinite(r).all()
+            log("ridge done; its decisions differ from the votes' on", int((r.argmax(1) != z.argmax(1)).sum()), "of", len(q))
+            z = z + a.ridge * r
+        except Exception as e:  # noqa: BLE001
+            log("RIDGE LEFT OUT, the votes stay:", repr(e)[:300])
     z[found <= 0] = 0.0                                          # a passage without any twin gets no vote
     assert np.isfinite(z).all() and z.shape == (len(q), 18)
     np.savez(a.out + ".tmp.npz", ids=q.id.to_numpy().astype("U"), z=z.astype(np.float32), closest=found.astype(np.float32), labels=np.array(x.labels))

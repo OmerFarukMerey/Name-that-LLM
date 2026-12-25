@@ -15,6 +15,7 @@ Writes the fitted parts for kaggle/bicluster/stack_mix.py.
 part of its own in front: the passages it did not read fall back to the part without it.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -30,6 +31,10 @@ S = "/private/tmp/claude-501/s/266829341968/scratchpad"
 WEIGHTS = dict(W0, bicl_gemma=0.2652, bicl_olmo=0.1637)
 FAST = ("bicl_phi4", "bicl_q14")
 LAMS = (3e-4, 1e-3, 3e-3, 1e-2, 3e-2)
+# the submissions run without these: stack_mix leaves out a part with a term that is not there, so no weight may be fitted for them.
+# STACK_ALL=1 keeps them, to measure what they would add.
+DROPPED = () if os.environ.get("STACK_ALL") else ("deb", "bicl_olmo")
+kept = lambda name: not any(name == d or name.startswith(d + "_") for d in DROPPED)
 
 
 class Data:
@@ -47,9 +52,9 @@ class Data:
             labels = z["labels"].astype(str).tolist()
             assert z["ids"].astype(str).tolist() == t.id.tolist() and (first is None or (first[0] == labels and first[1].id.tolist() == t.id.tolist()))
             first = (labels, t)
-            LP.update({k[4:]: z[k].astype(np.float64) for k in z.files if k.startswith("lp__")})
+            LP.update({k[4:]: z[k].astype(np.float64) for k in z.files if k.startswith("lp__") and kept(k[4:])})
             for k in z.files:
-                if k.endswith("__plain"):
+                if k.endswith("__plain") and kept(k[6:-7]):
                     n = k[6:-7]
                     BICL[n] = {f: z[f"bicl__{n}__{f}"].astype(np.float64) for f in ("plain", "cent")}
                     BICL[n].update(multi=z[f"bicl__{n}__multi"].astype(bool), rows=z[f"bicl__{n}__rows"].astype(bool))
@@ -60,8 +65,8 @@ class Data:
     def kirderf(cls):
         r = load(S + "/fe_s3", S + "/re_mistral", S + "/qwen32_nf4")
         T = dict({k: v[1] for k, v in F.BICL_W.items()}, bicl_qwen32=0.98)
-        BICL = {n: dict(plain=F.lsm(p / T[n]), cent=F.lsm(c / T[n]), multi=m, rows=np.ones(len(r.y), bool)) for n, (p, c, m) in r.bicl.items() if n in WEIGHTS}
-        return cls(r.labels, r.y, r.prompt, r.lp, BICL)
+        BICL = {n: dict(plain=F.lsm(p / T[n]), cent=F.lsm(c / T[n]), multi=m, rows=np.ones(len(r.y), bool)) for n, (p, c, m) in r.bicl.items() if n in WEIGHTS and kept(n)}
+        return cls(r.labels, r.y, r.prompt, {k: v for k, v in r.lp.items() if kept(k)}, BICL)
 
     def terms(self, readers):
         """[terms, rows, classes] centred over the classes, their names, the submissions' weights."""

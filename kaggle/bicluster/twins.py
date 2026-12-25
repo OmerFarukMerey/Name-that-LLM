@@ -239,3 +239,14 @@ def features(P, n, labels, settings=SETTINGS):
 
 def centred(z):
     return z - z.mean(1, keepdims=True)
+
+
+def combine(linear, trees, family, labels):
+    """exp134i: the choice inside a family mostly from the trees that were fitted on it, the choice between vendors from the 18-way models."""
+    fam = families(labels)
+    out = np.zeros_like(trees)
+    a, b, c = centred((centred(linear) + centred(trees)) / 2), centred(trees), centred(family)
+    for k in np.unique(fam):
+        i = fam == k
+        out[:, i] = a[:, i].mean(1, keepdims=True) + (2 * (c[:, i] - c[:, i].mean(1, keepdims=True)) + b[:, i] - b[:, i].mean(1, keepdims=True)) / 3
+    return out

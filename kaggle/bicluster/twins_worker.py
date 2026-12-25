@@ -1,6 +1,8 @@
 """The topic-twin votes of the test passages (twins.py), in a process of their own: the index takes about 5 GB of memory.
 
-    python twins_worker.py --query query.csv --index <folder of ntl-twins-index> --out twins.npz [--which trees|linear|both]
+    python twins_worker.py --query query.csv --index <folder of ntl-twins-index> --out twins.npz [--which trees|linear|both|family] [--model <folder>]
+
+family: the choice inside a vendor's models from trees fitted for it (ntl-twins-model, its folder as --model; exp134i)
 
 out: ids, z (rows x 18, log-odds per model, mean 0 in a row; label order in `labels`), closest (similarity of the nearest prompt)
 """
@@ -17,10 +19,17 @@ T0 = time.time()
 log = lambda *a: print(f"[twins {time.time() - T0:5.0f}s]", *a, flush=True)
 
 
-def model_scores(folder, F, names, which):
+def model_scores(folder, F, names, which, labels=None):
     m = np.load(folder + "/model.npz", allow_pickle=False)
     assert m["names"].astype(str).tolist() == list(names), "the model was fitted on other votes"
     out = []
+    if which == "family":
+        import lightgbm as lgb
+
+        c = m["cols"]
+        rows = np.concatenate([F.reshape(-1, F.shape[2]), np.tile(np.arange(18), len(F))[:, None]], 1).astype(np.float32)
+        read = lambda f: lgb.Booster(model_file=f"{folder}/{f}.txt").predict(rows).reshape(-1, 18)
+        return twins.combine(F[:, :, c] / m["sd"][c] @ m["w"], read("trees"), read("trees_family"), labels)
     if which in ("linear", "both"):
         c = m["cols"]
         out.append(F[:, :, c] / m["sd"][c] @ m["w"])
@@ -38,6 +47,7 @@ def main():
     p.add_argument("--index", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--which", default="trees")
+    p.add_argument("--model", default="")
     a = p.parse_args()
     q = pd.read_csv(a.query, dtype={"id": str})
     q["text"] = q.text.fillna("").astype(str)
@@ -46,7 +56,7 @@ def main():
     P = x.pairs(q.text)
     log("pairs", len(P["q"]))
     F, names = twins.features(P, len(q), x.labels)
-    z = model_scores(a.index, F.astype(np.float32), names, a.which)
+    z = model_scores(a.model or a.index, F.astype(np.float32), names, a.which, x.labels)
     found = F[:, :, names.index("closest")][:, 0]
     z[found <= 0] = 0.0                                          # a passage without any twin gets no vote
     assert np.isfinite(z).all() and z.shape == (len(q), 18)

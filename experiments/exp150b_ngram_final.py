@@ -5,9 +5,11 @@ Runs (each one fit on the whole pool, about a minute): the official passages of 
 <scratch>/ngram/pred_<name>.npz (log-probabilities for official [out of fold], stack, exam, fresh).
 
     PYTHONPATH=src:experiments:kaggle/bicluster python experiments/exp150b_ngram_final.py <scratch dir> '<runs as json>'
+Version 2 (exp150f): NGRAM_V2=1 adds the view of sentence openings (x 0.25) and gives the words 1.5 times the scale.
 runs: {"name": {"official": 3.0, "folds": 5, "without": ["kirderf/"], "lam": .., "share": .., "style": .., "lr": .., "epochs": ..}, ...}
 """
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -19,6 +21,7 @@ import exp150_ngram_data as N
 import ngram_model as M
 
 LEAST = dict(char=8)
+SCALE = dict(char=1.0, word=1.5, shape=1.0, open=0.25) if os.environ.get("NGRAM_V2") else dict(char=1.0, word=1.0, shape=1.0)
 
 
 def lsm(z):
@@ -29,7 +32,7 @@ def lsm(z):
 if __name__ == "__main__":
     M.guard()
     S, runs = Path(sys.argv[1]) / "ngram", json.loads(sys.argv[2])
-    views = ["char", "word", "shape"]
+    views = list(SCALE)
     T0 = time.time()
     say = lambda *a: print(f"[{time.time() - T0:6.0f}s]", *a, flush=True)
     p = pd.read_parquet(S / "pool.parquet")
@@ -48,6 +51,9 @@ if __name__ == "__main__":
     panel[code, y] = True
     say(len(al), "passages, columns", X[3], "nonzeros", len(X[1]))
     XS = {n: space(d.text.tolist()) for n, d in sets.items()}
+    ends = np.cumsum([int((m[0] >= 0).sum()) for m in space.maps])
+    for A in [X] + list(XS.values()):
+        M.rescale(A[1], A[2], ends, np.array([SCALE[v] for v in views], np.float32))
     q = {n: d.model.map(L).to_numpy() for n, d in sets.items()}
     ba = lambda y, z: float(np.mean([(z.argmax(1)[y == c] == c).mean() for c in np.unique(y)]))
     inner = {n: np.where(fam[v][:, None] == fam[None, :], 0.0, -1e9) for n, v in q.items()}

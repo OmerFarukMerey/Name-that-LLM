@@ -16,12 +16,12 @@ done
 A="$S/stack_a $S/stack_b"; V=$S/twmodel/votes.npz
 run() { n=$1; shift; echo "=== $n $(date -u +%H:%M:%S)"; $PY "$@" > $OUT/$n.log 2>&1 || echo "$n FAILED: $(tail -2 $OUT/$n.log)"; }
 run exp150c_plain experiments/exp150c_ngram_mix.py $S $S/ngram/pred_full_plain.npz ${=A} --votes $V
-run exp150c_style35 experiments/exp150c_ngram_mix.py $S $S/ngram/pred_full_style35.npz ${=A} --votes $V
+run exp150c_v2 experiments/exp150c_ngram_mix.py $S $S/ngram/pred_full_v2.npz ${=A} --votes $V
 run exp137 experiments/exp137_stack_twins.py $S ${=A} --votes $V
 run exp131_plain experiments/exp131_fit_stack.py $S/stack_plain.json ${=A}
 run exp131_style experiments/exp131_fit_stack.py $S/stack_style.json ${=A} --style
-run exp131_joint_plain experiments/exp131_fit_stack.py $S/stack_joint_plain.json ${=A} --lp ngram=$S/ngram/pred_full_style35.npz --votes $V
-run exp131_joint_style experiments/exp131_fit_stack.py $S/stack_joint_style.json ${=A} --lp ngram=$S/ngram/pred_full_style35.npz --votes $V --style
+run exp131_joint_plain experiments/exp131_fit_stack.py $S/stack_joint_plain.json ${=A} --lp ngram=$S/ngram/pred_full_v2.npz --votes $V
+run exp131_joint_style experiments/exp131_fit_stack.py $S/stack_joint_style.json ${=A} --lp ngram=$S/ngram/pred_full_v2.npz --votes $V --style
 run exp144 experiments/exp144_stack_shapes.py $S ${=A}
 cat > $S/plans.json <<'PLANS'
 {"as submitted": [["bicl_phi4", 1.0], ["bicl_q14", 1.0], ["bicl_mistral", 0.8], ["bicl_gemma", 0.8], ["bicl_qwen32", 0.8]],

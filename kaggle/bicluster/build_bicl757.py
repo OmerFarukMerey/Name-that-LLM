@@ -1110,7 +1110,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     if encoder:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + encoder["from"]]
     if ngram:
-        m["dataset_sources"] = m["dataset_sources"] + ["omerfarukmerey/ntl-ngram-own"]
+        m["dataset_sources"] = m["dataset_sources"] + ["omerfarukmerey/" + ngram.get("data", "ntl-ngram-own2")]      # version 1: ntl-ngram-own
     if r27_from:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + r27_from.split(":")[0]]
     if own:

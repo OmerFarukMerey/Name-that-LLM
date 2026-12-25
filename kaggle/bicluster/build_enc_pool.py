@@ -86,4 +86,4 @@ if __name__ == "__main__":
         data(sys.argv[2])
     else:
         kernel("ntl-mbert-pool", True, seconds=10800, tokens=4096, every=200)
-        kernel("ntl-mbert-dry", False, tiny=True, limit=6000, seconds=420, tokens=2048, every=40, measure=20, epochs2=1)
+        kernel("ntl-mbert-dry", False, tiny=True, limit=6000, seconds=150, tokens=2048, every=40, measure=20, epochs2=1)

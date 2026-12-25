@@ -116,6 +116,41 @@ def share_grads(net):
         send()
 
 
+def largest_batch(net, A, device, vocabulary):
+    """The largest of A["tokens"], 3/4, 1/2 and 3/8 of it with which a full step fits into the memory of every process: optimizer state and
+    moving average included, once with long passages and once with short ones."""
+    for tokens in [int(A["tokens"] * f) for f in (1, 0.75, 0.5, 0.375)]:
+        ok = torch.ones((), device=device)
+        opt = torch.optim.AdamW(groups_of(net, 0.0, 0.0, 0.0), fused=device.type == "cuda")      # a learning rate of zero: the weights stay
+        try:
+            for width in (A["max_len"], 48, A["max_len"]):
+                ids = torch.randint(10, vocabulary, (max(1, tokens // width), width), device=device)
+                with torch.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+                    z = net(ids, torch.ones_like(ids))
+                z.float().logsumexp(1).mean().backward()
+                for p in net.parameters():                                                          # finite and small, whatever fp16 made of it
+                    if p.grad is not None:
+                        p.grad.zero_()
+                opt.step()
+        except torch.OutOfMemoryError:
+            ok.zero_()
+        z = ids = None
+        opt.zero_grad(set_to_none=True)
+        del opt
+        for p in net.parameters():
+            p.grad = None
+        peak = torch.cuda.max_memory_allocated(device) / 2 ** 30 if device.type == "cuda" else 0.0
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+        if WORLD > 1:
+            torch.distributed.all_reduce(ok, op=torch.distributed.ReduceOp.MIN)
+        log(f"memory: a step of {tokens} tokens {'fits' if ok else 'does not fit'}, peak {peak:.1f} GiB")
+        if ok:
+            return tokens
+    raise RuntimeError("no batch fits")
+
+
 def train(net, toks, y, w, seen, A, lr, head_lr, steps, stream, device, pad, tag, ema=None, budget=None):
     """steps: number of updates, or None: from the speed of the first ones and the time budget. seen: [passages, 18] classes of the panel loss or None."""
     opt = torch.optim.AdamW(groups_of(net, lr, head_lr), eps=1e-6, betas=(0.9, 0.98), fused=device.type == "cuda")
@@ -228,6 +263,9 @@ def main():
         for p in net.parameters():
             torch.distributed.broadcast(p.data, 0)
     ema = copy.deepcopy(net)
+    before = [p.detach().clone() for p in list(net.parameters())[:3]]
+    A["tokens"] = largest_batch(net, A, device, net.encoder.config.vocab_size)
+    assert all(torch.equal(a, b) for a, b in zip(before, list(net.parameters())[:3])), "the probe must not change the weights"
 
     def endless(lengths, seed, passes=10 ** 6):
         for k in range(passes):
@@ -254,7 +292,7 @@ def main():
         report[name] = r
 
     judge(ema, "pool")
-    start = copy.deepcopy(ema.state_dict())
+    start = {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}
 
     def save(model):
         if RANK:

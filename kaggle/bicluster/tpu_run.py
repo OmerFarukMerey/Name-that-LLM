@@ -190,6 +190,8 @@ def load_data(labels, tok, max_len):
         f"{np.mean([len(t) for t in toks]):.0f}; classes {dict(zip(labels, n_c.tolist()))}")
     off = dict(toks=enc(tr.text), y=tr.model.map(ix).to_numpy(), key=("T:" + tr.prompt_id.astype(str)).to_numpy(), prompt=tr.prompt_id.astype(str).to_numpy())
     data = dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key), source=pd.factorize(pool.source_dataset)[0])
+    if A.get("show_p"):                                      # labelled twins may be more distant: the reader learns when they are of little use
+        data["show"] = near_groups(key, A.get("show_min", A["near_min"]))
     look_up(pool, toks, y, tr)
     if style is not None and A.get("close_passages"):       # the late stage: prompts by how official their passages look
         v = pd.Series(f * likeness(style, y, A["close_power"], 0.02, 20.0)).groupby(key).transform("mean").to_numpy()
@@ -297,8 +299,9 @@ def run_stage(tag, state, step_fn, batches, n_steps, stop_left, lr, head_lr, war
     return state, done, key
 
 
-def near_groups(key):
-    """Per group (in groups_of's order) the groups of the most similar other prompts (build_near.py)."""
+def near_groups(key, least=None):
+    """Per group (in groups_of's order) the groups of the most similar other prompts (build_near.py), the closest first."""
+    least = A["near_min"] if least is None else least
     if not A.get("near_file"):
         return None
     with np.load(A["near_file"], allow_pickle=False) as z:
@@ -309,8 +312,8 @@ def near_groups(key):
     out = [[] for _ in u]
     for i, g in enumerate(here):
         if g >= 0:
-            out[g] = [int(here[j]) for j, s in zip(idx[i], sim[i]) if j >= 0 and here[j] >= 0 and s >= A["near_min"]]
-    log(f"near prompts: {np.mean([len(v) > 0 for v in out]):.3f} of {len(u)} groups have some, {np.mean([len(v) for v in out if v]):.1f} each")
+            out[g] = [int(here[j]) for j, s in zip(idx[i], sim[i]) if j >= 0 and here[j] >= 0 and s >= least]
+    log(f"near prompts (similarity {least} or more): {np.mean([len(v) > 0 for v in out]):.3f} of {len(u)} groups have some, {np.mean([len(v) for v in out if v]):.1f} each")
     return out
 
 
@@ -339,9 +342,9 @@ def batch_stream(data, passes, copies_of=None):
     distinct = bool(A.get("distinct"))
     rules = None if distinct else lambda c: C.excluded(c, model, prompt, copies)
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
-    show = bool(HYBRID and A.get("show_p") and data.get("near"))
+    show = bool(HYBRID and A.get("show_p") and data.get("show"))
     if show:
-        near_all = list(data["near"]) + [[]] * len(rows2)
+        near_all = list(data["show"]) + [[]] * len(rows2)
         source = np.concatenate([data["source"], np.full(len(toks) - len(data["source"]), -1)])
     for _ in range(passes):
         now = np.flatnonzero(RNG.random(len(rows)) < chance)

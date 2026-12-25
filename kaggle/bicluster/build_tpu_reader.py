@@ -38,7 +38,7 @@ Q38 = dict(hybrid=True, rows=8, max_pass_len=448, dropout=0.1, lr=5e-5, head_lr=
 # with and without the answers a submission would look up (eval_refs.npz)
 _two = ["fresh", "official"]
 HELD = dict(folds="official_folds.json", lr=6e-5, head_lr=1.5e-4, lr2=2.5e-5, head_lr2=1e-4, dropout=0.05, official_copies=2, stage2_passes=3, soup=0.0, near_p=0.20,
-            show_p=0.5, show_most=7, eval_refs="eval_refs.npz", shown_sets=dict(mid=_two, stage1=_two, close=_two, final=_two, all=["fresh", "stack"]),
+            show_p=0.5, show_min=0.15, show_most=7, eval_refs="eval_refs.npz", shown_sets=dict(mid=_two, stage1=_two, close=_two, final=_two, all=["fresh", "stack"]),
             sets=dict(init=["fresh", "exam", "official"], mid=_two, stage1=_two, close=_two, final=["fresh", "pairs", "official"], all=["fresh", "exam", "stack"]))
 Q38_BASE = "keithtyser/ntl-base-qwen38-27b-bf16"
 BASES.update({

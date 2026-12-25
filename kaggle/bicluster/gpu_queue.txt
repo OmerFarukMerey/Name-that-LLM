@@ -3,9 +3,10 @@ ntl-stack-a 12500
 pause   # until both submissions of tonight are committed (removed by a background job)
 ntl-stack-b 12500
 ntl-stack-late 3000 after ntl-stack-a,ntl-stack-b
-ntl-company 3000
+ntl-mbert-pool 13500
+ntl-stack-glm 13500 after ntl-stack-a,ntl-stack-b
 ntl-embed-pool 3000
 ntl-kimi-train 8000
-ntl-stack-glm 13500 after ntl-stack-a,ntl-stack-b
+ntl-company 3000
 ntl-newreaders 6500
 ntl-twin-pmi 3000

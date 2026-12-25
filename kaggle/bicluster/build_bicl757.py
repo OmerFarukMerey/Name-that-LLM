@@ -479,6 +479,20 @@ OPEN_MIX = [('''    wsum = sum(float(s.get("w", 1.0)) for s in used)
     log("bicl passages read:", {s["name"]: int(BICL[s["name"]]["rows"].sum()) for s in used})
 ''')]
 
+# fast27: the public 27B stage reads with r27_context.py's loop, two batches at once on the two GPUs, when a check on a few passages
+# finds the same scores; else, or after any error, its own loop runs as before.
+FAST27 = '''    try:
+        import r27_context as X
+
+        seqs = [(x, [(k, len(x) - 1)]) for k, x in enumerate(ids)]
+        if X.two_at_once(model, HEAD, seqs, len(ids), tok.pad_token_id, log) == 2:
+            lp, seen = X.read(model, HEAD, seqs, len(ids), tok.pad_token_id, batch=capacity, log=log, streams=2)
+            assert (seen == 1).all() and np.isfinite(lp).all()
+            logits[:], scored[:], i = lp, True, len(order)
+    except Exception as e:  # noqa: BLE001
+        log("two batches at once failed, the plain loop reads:", repr(e)[:300])
+'''
+
 # q38 with twins (exp135): the retrained 27B reader sees labelled answers on the same subject in front of the passages it reads; they are
 # looked up in the index of ntl-twins-index for the family each prompt group goes by in the mix so far. Without them it reads as before.
 REFS_RUNNER = '''        if spec.get("twins_refs"):
@@ -683,7 +697,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -842,8 +856,11 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     after_run += [code(SMOKE_TWINS.replace("__WHICH__", twins.get("which", "trees")))] if twins else []
     learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
     learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py", "twins_refs.py")] if twins or (q38 and q38.get("twins")) else []
-    learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 else []
+    learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 or fast27 else []
     inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
+    if fast27:
+        a = "    while i < len(order):\n        bs = packs(len(ids[order[i]]),capacity)\n"
+        swap(cells, one(cells, "%%writefile r27_stage.py"), a, FAST27 + a)
     if second_look:
         swap(cells, one(cells, "%%writefile v1_stage.py"), *SECOND_STAGE)
         swap(cells, one(cells, "%%writefile paired_reader.py"), *SECOND_FEATURES)

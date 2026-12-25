@@ -129,7 +129,8 @@ class Index:
             sparse.save_npz(f"{folder}/view_{v}.npz", m, compressed=False)
 
     @classmethod
-    def load(cls, folder):
+    def load(cls, folder, views=None):
+        """views: only these similarity views ((): the topics alone, enough to look prompts up)."""
         import joblib
 
         x = cls()
@@ -139,7 +140,7 @@ class Index:
         d = joblib.load(folder + "/vectorizers.joblib")              # written by our own kernel
         x.labels, x.topic, x.vec = j["labels"], d["topic"], d["vec"]
         x.centres = sparse.load_npz(folder + "/centres.npz").tocsr()
-        x.mat = {v: sparse.load_npz(f"{folder}/view_{v}.npz").tocsr() for v in j["views"]}
+        x.mat = {v: sparse.load_npz(f"{folder}/view_{v}.npz").tocsr() for v in j["views"] if views is None or v in views}
         x._where()
         return x
 

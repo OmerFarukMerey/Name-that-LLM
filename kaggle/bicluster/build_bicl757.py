@@ -479,6 +479,27 @@ OPEN_MIX = [('''    wsum = sum(float(s.get("w", 1.0)) for s in used)
     log("bicl passages read:", {s["name"]: int(BICL[s["name"]]["rows"].sum()) for s in used})
 ''')]
 
+# q38 with twins (exp135): the retrained 27B reader sees labelled answers on the same subject in front of the passages it reads; they are
+# looked up in the index of ntl-twins-index for the family each prompt group goes by in the mix so far. Without them it reads as before.
+REFS_RUNNER = '''        if spec.get("twins_refs"):
+            try:
+                import glob
+
+                lp, read = bicl_average()
+                z = sum(LP.values())
+                z = z / max(1, sum(abs(v).max() > 0 for v in LP.values())) if a.sk_div else z
+                z = z - z.max(1, keepdims=True)
+                z = z - np.log(np.exp(z).sum(1, keepdims=True))
+                z = np.where(read[:, None], (1.0 - a.bicl_share) * np.maximum(z, np.log(1e-15)) + a.bicl_share * lp, z)
+                np.savez(f"{work}/{spec['name']}_guess.npz", rows=_rows, guess=np.array(LABELS)[z.argmax(1)])
+                _index = os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-index/index/index.json", recursive=True))[0]))
+                subprocess.run([sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "twins_refs.py"), "--query", qpath, "--groups", gpath,
+                                "--guess", f"{work}/{spec['name']}_guess.npz", "--index", _index, "--out", f"{work}/{spec['name']}_refs.npz"], check=True, timeout=1500)
+                cmd += ["--refs", f"{work}/{spec['name']}_refs.npz"]
+            except Exception as _e:  # noqa: BLE001
+                log("LABELLED TWINS SKIPPED, the reader goes without:", repr(_e)[:300])
+'''
+
 # stack (exp131): weights fitted on fresh passages of all 18 classes (stack_mix.py) in place of the hand-set ones. Which groups the
 # large readers read and how they are split is still decided by the hand-set mix; any problem keeps that mix.
 LEARNED = '''def learned_mix(P):
@@ -688,6 +709,11 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         a = '"bicl_worker.py"),'
         assert runner.count(a) == 1
         runner = runner.replace(a, 'spec.get("worker", "bicl_worker.py")),')
+        if q38.get("twins"):
+            assert open_below and not split_above and '["--plan"' not in runner
+            a = """            cmd += ["--rows", f"{work}/{spec['name']}_rows.npy"]\n    if os.path.exists(out):\n"""
+            assert runner.count(a) == 1
+            runner = runner.replace(a, a[:a.index("    if os.path.exists")] + REFS_RUNNER + a[a.index("    if os.path.exists"):])
     if stack:
         a = "P = bicl_distinct(bicl_family(bicl_mix(blend(LP))))\n"
         fitted = json.dumps(json.loads(Path(stack).read_text(encoding="utf-8")), separators=(",", ":"))
@@ -711,7 +737,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     if q38:         # {"from": "<kernel>:<folder>", "w": weight, "temp": temperature}
         kernel, folder = q38["from"].split(":")
         extra = dict(name="bicl_q38", type="bicl", worker="r27_context.py", w=float(q38.get("w", 0.3)), temp=float(q38.get("temp", 1.0)), max_k=int(max_k or 6),
-                     **({"open_below": float(open_below)} if open_below else {}), **({"split_above": float(split_above)} if split_above else {}))
+                     **({"open_below": float(q38.get("open", open_below))} if open_below else {}), **({"split_above": float(split_above)} if split_above else {}),
+                     **({"twins_refs": True, "shown_w": float(q38.get("shown_w", 1.0)), "shown_only": bool(q38.get("shown_only", False)), "most": int(q38.get("most", 7))} if q38.get("twins") else {}))
         swap(cells, run, '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n',
              '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n'
              f'    MODELS.append(dict({extra!r}, reference=R27_REFERENCE, shards=R27_SHARDS, wheels_assets=R27_WHEEL_ASSETS, work="/kaggle/temp/r27/base",\n'
@@ -814,7 +841,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
     after_run += [code(SMOKE_TWINS.replace("__WHICH__", twins.get("which", "trees")))] if twins else []
     learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
-    learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py")] if twins else []
+    learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py", "twins_refs.py")] if twins or (q38 and q38.get("twins")) else []
     learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 else []
     inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
     if second_look:
@@ -870,7 +897,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + [KIMI_TRAIN_KERNEL]
     if q38:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
-    if twins:
+    if twins or (q38 and q38.get("twins")):
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"]
     if own:
         m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + v.split(":")[0] for v in own.values()})

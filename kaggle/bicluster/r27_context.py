@@ -304,7 +304,12 @@ def main():
             for i, k, j in zip(z["q"], z["rank"], z["ref"]):
                 of[i].append((int(k), int(j)))
             guess = z["guess"].astype(str)
-            refs = dict(lists=[of[i] for i in entry], text=z["text"].astype(str).tolist(), label=z["label"].astype(str).tolist(), guess=[guess[i] for i in entry])
+            if "text" in z.files:
+                text = z["text"].astype(str).tolist()
+            else:                                            # twins_refs.py: one run of bytes, cut at text_at
+                raw, at = z["text_bytes"].tobytes(), z["text_at"]
+                text = [raw[s:e].decode() for s, e in zip(at[:-1], at[1:])]
+            refs = dict(lists=[of[i] for i in entry], text=text, label=z["label"].astype(str).tolist(), guess=[guess[i] for i in entry])
     r = predict(model, tok, head, [have.index(l) for l in spec["labels"]], spec, [texts[i] for i in entry], cluster, refs=refs)
     keep = np.flatnonzero(main_)
     rows = entry[keep]

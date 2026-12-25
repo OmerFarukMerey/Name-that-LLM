@@ -158,7 +158,7 @@ def main():
     stage = next(c["source"] for c in src if c["cell_type"] == "code" and c["source"].startswith("%%writefile r27_stage.py"))
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
     cells = [{"cell_type": "markdown", "metadata": {}, "source": f"# {globals()['NAME']}\n\nexp130: independent public readers on the fresh rows of {SOURCE}. Private experiment."},
-             code(stage), code("%%writefile r27_multi.py\n" + (HERE / "r27_multi.py").read_text(encoding="utf-8")),
+             code(stage), code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8")), code("%%writefile r27_multi.py\n" + (HERE / "r27_multi.py").read_text(encoding="utf-8")),
              code("%%writefile pair_reader.py\n" + (HERE / "pair_reader.py").read_text(encoding="utf-8")),
              code(FRESH.replace("__SEED__", str(SEED)))]
     if dry:         # RUN's own first part (inputs, rows, partners, paths) with the two reader calls left out

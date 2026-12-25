@@ -310,3 +310,13 @@ def test_the_t4_reader_reads_what_the_trainer_read(tmp_path, monkeypatch):
     _close(only["plain"][has], shown[has])
     _close(only["plain"][~has], want[~has])
     _close(read(spec, None)["plain"], want)
+    # two batches at once, as on two GPUs (here the second half of the layers plays the second one): the same scores, no gate left closed
+    seqs = X.sequences(X.clusters_of(groups, [len(t) for t in toks], 6, 248, 2), toks, SEP, unknown)
+    a, b = (X.read(whole, head, seqs, len(toks), 0, budget=64, batch=2, log=lambda *a: None, cut=c) for c in (None, 4))
+    assert np.abs(a[0] - b[0]).max() < 1e-4 and (a[1] == b[1]).all()
+    layers = whole.model.language_model.layers
+    assert not layers[4]._forward_pre_hooks
+    broken = layers[6].register_forward_pre_hook(lambda m, x: 1 / 0)       # an error in either half ends the reading, it does not hang it
+    with pytest.raises(RuntimeError, match="division"):
+        X.read(whole, head, seqs, len(toks), 0, budget=64, batch=2, log=lambda *a: None, cut=4)
+    broken.remove()

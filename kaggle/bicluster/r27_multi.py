@@ -1,7 +1,8 @@
 """Several LoRA readers on one Qwen3.8-27B NF4 base: the base is loaded once and the adapters take turns.
 
 The forward (chunked gated delta rule, last real token after the final norm, 18-way head) is r27_stage.py's, the module of the
-public line; only the loop over adapters is new. --rows: read these rows of the query only (the others stay NaN).
+public line; the reading loop is r27_context.py's (two batches at once on the two GPUs, after a check that this changes nothing);
+the loop over adapters is new. --rows: read these rows of the query only (the others stay NaN).
 
     python r27_multi.py --query q.csv --adapters '[["run6a", "/kaggle/input/.../"]]' --out-dir out --reference ... --shard ...
 """
@@ -15,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import r27_context as X
 import r27_stage as R
 
 
@@ -68,6 +70,7 @@ def main():
     order = np.argsort([-len(x) for x in ids], kind="stable")
     os.makedirs(a.out_dir, exist_ok=True)
     before = {id(m): set(m._forward_hooks) for m in model.modules()}
+    seqs, streams, pad = [(x, [(k, len(x) - 1)]) for k, x in enumerate(ids)], 0, tok.pad_token_id
     for name, folder in json.loads(a.adapters):
         folder = Path(folder)
         if (folder / "adapter" / "adapter_config.json").is_file():
@@ -76,6 +79,14 @@ def main():
         head, n = R.attach_adapter(model, folder, labels)
         assert n > 300 and len(set(labels)) == 18, (n, labels)
         logits, capacity, i, t = np.full((len(q), 18), np.nan, np.float32), a.batch_size, 0, time.time()
+        try:
+            streams = streams or X.two_at_once(model, head, seqs, len(ids), pad, R.log)
+            lp, seen = X.read(model, head, seqs, len(ids), pad, batch=a.batch_size, log=R.log, streams=streams)
+            assert (seen == 1).all()
+            logits[todo] = lp
+            i = len(order)
+        except Exception as e:  # noqa: BLE001
+            R.log("the old loop reads this adapter:", repr(e)[:300])
         while i < len(order):
             bs = R.packs(len(ids[order[i]]), capacity)
             idx = order[i:i + bs]

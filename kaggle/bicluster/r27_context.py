@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -98,44 +99,130 @@ def twins_in_front(groups, toks, refs, ref_toks, ref_label, guess, names, unknow
     return out
 
 
-def read(model, head, seqs, n, pad, budget=1536, batch=12, log=print):
-    """Mean log-probabilities of the readings of every passage: (n, 18) and how often it was read."""
+class Gates:
+    """Two batches at once on a model that is split over two GPUs: each GPU serves one batch at a time, so that neither waits for the
+    other half of the model. A thread enters through the first GPU's gate and passes to the second at the first layer that lives there."""
+
+    def __init__(self, layers, cut):
+        self.first, self.second, self.mine = threading.Lock(), threading.Lock(), threading.local()
+        self.hook = layers[cut].register_forward_pre_hook(self._cross)
+
+    def _cross(self, module, args):
+        if getattr(self.mine, "at", 0) == 1:
+            self.second.acquire()                            # its holder needs nothing from the first gate: no deadlock
+            self.mine.at = 2
+            self.first.release()
+
+    def __enter__(self):
+        self.first.acquire()
+        self.mine.at = 1
+
+    def __exit__(self, *exc):
+        at, self.mine.at = getattr(self.mine, "at", 0), 0
+        if at:
+            (self.first if at == 1 else self.second).release()
+
+
+def second_gpu(lm):
+    """The first layer on another device than layer 0, or None."""
+    where = [next(l.parameters()).device for l in lm.layers]
+    return next((i for i, d in enumerate(where) if d != where[0]), None)
+
+
+def read(model, head, seqs, n, pad, budget=1536, batch=12, log=print, cut=None, streams=2):
+    """Mean log-probabilities of the readings of every passage: (n, 18) and how often it was read. On two GPUs two batches are under
+    way at once (cut: the layer where the second GPU begins, found by itself)."""
     import torch
     import torch.nn.functional as F
 
-    order = np.argsort([-len(s) for s, _ in seqs], kind="stable")
-    total, seen, i, t, shown = np.zeros((n, 18)), np.zeros(n), 0, time.time(), time.time()
     lm = model.model.language_model if hasattr(model.model, "language_model") else model.model
+    cut = second_gpu(lm) if cut is None else cut
+    gates = Gates(lm.layers, cut) if cut is not None and streams > 1 else None
     first = next(lm.embed_tokens.parameters()).device
-    while i < len(order):
+    order = np.argsort([-len(s) for s, _ in seqs], kind="stable").tolist()
+    todo, i = [], 0
+    while i < len(order):                                    # longest first, equal lengths together
         L = -(-len(seqs[order[i]][0]) // 64) * 64
-        idx = order[i:i + min(batch, max(1, budget // L))]
-        try:
-            with torch.inference_mode():
-                x = torch.full((len(idx), len(seqs[idx[0]][0])), pad, dtype=torch.long)
-                keep = torch.zeros_like(x)
-                for r, j in enumerate(idx):
-                    s = seqs[j][0]
-                    x[r, :len(s)], keep[r, :len(s)] = torch.tensor(s), 1
-                h = lm(input_ids=x.to(first), attention_mask=keep.to(first), use_cache=False).last_hidden_state
-                at = [(r, e, p) for r, j in enumerate(idx) for p, e in seqs[j][1]]
-                z = h[torch.tensor([a[0] for a in at], device=h.device), torch.tensor([a[1] for a in at], device=h.device)]
-                z = F.linear(z.to(head.device, torch.float32), head).cpu().numpy().astype(np.float64)
-        except torch.cuda.OutOfMemoryError:
-            if len(idx) == 1:
-                raise
-            torch.cuda.empty_cache()
-            batch = max(1, len(idx) // 2)
-            log("out of memory, batch size now", batch)
-            continue
-        assert np.isfinite(z).all()
-        np.add.at(total, [a[2] for a in at], lsm(z))
-        np.add.at(seen, [a[2] for a in at], 1)
-        i += len(idx)
-        if time.time() - shown > 120:
-            shown = time.time()
-            log(f"{i} / {len(order)} sequences, {(time.time() - t) / i * (len(order) - i) / 60:.0f} min left")
+        k = min(batch, max(1, budget // L))
+        todo.append(order[i:i + k])
+        i += k
+    total, seen, done, t, lock, errors = np.zeros((n, 18)), np.zeros(n), [0, time.time()], time.time(), threading.Lock(), []
+
+    def one(idx):
+        with torch.inference_mode():
+            x = torch.full((len(idx), max(len(seqs[j][0]) for j in idx)), pad, dtype=torch.long)
+            keep = torch.zeros_like(x)
+            for r, j in enumerate(idx):
+                s = seqs[j][0]
+                x[r, :len(s)], keep[r, :len(s)] = torch.tensor(s), 1
+            h = lm(input_ids=x.to(first), attention_mask=keep.to(first), use_cache=False).last_hidden_state
+            at = [(r, e, p) for r, j in enumerate(idx) for p, e in seqs[j][1]]
+            z = h[torch.tensor([a[0] for a in at], device=h.device), torch.tensor([a[1] for a in at], device=h.device)]
+            return at, F.linear(z.to(head.device, torch.float32), head).cpu().numpy().astype(np.float64)
+
+    def work():
+        while not errors:
+            with lock:
+                if not todo:
+                    return
+                idx = todo.pop(0)
+            try:
+                if gates:
+                    with gates:
+                        at, z = one(idx)
+                else:
+                    at, z = one(idx)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                if len(idx) == 1:
+                    errors.append("a single sequence does not fit")
+                    return
+                with lock:
+                    todo[:0] = [idx[: len(idx) // 2], idx[len(idx) // 2:]]
+                    log("out of memory, a batch of", len(idx), "is split")
+                continue
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e)[:500])
+                return
+            with lock:
+                if not np.isfinite(z).all():
+                    errors.append("non-finite scores")
+                    return
+                np.add.at(total, [a[2] for a in at], lsm(z))
+                np.add.at(seen, [a[2] for a in at], 1)
+                done[0] += len(idx)
+                if time.time() - done[1] > 120:
+                    done[1] = time.time()
+                    log(f"{done[0]} / {len(order)} sequences, {(time.time() - t) / done[0] * (len(order) - done[0]) / 60:.0f} min left")
+
+    threads = [threading.Thread(target=work) for _ in range(2 if gates else 1)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    if gates:
+        gates.hook.remove()
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    assert done[0] == len(order), (done[0], len(order))
+    log(f"{len(order)} sequences, {sum(len(s) for s, _ in seqs) / max(1e-9, time.time() - t):.0f} tokens per second, {len(threads)} at once")
     return total / np.maximum(seen, 1)[:, None], seen
+
+
+def two_at_once(model, head, seqs, n, pad, log=print):
+    """2 when two batches at once give the same scores as one after the other on a few sequences, else 1."""
+    some = [seqs[i] for i in np.linspace(0, len(seqs) - 1, min(32, len(seqs))).astype(int)]
+    try:
+        t = time.time()
+        a, seen = read(model, head, some, n, pad, log=lambda *x: None, streams=1)
+        one, t = time.time() - t, time.time()
+        b, _ = read(model, head, some, n, pad, log=lambda *x: None, streams=2)
+        gap = np.abs(a - b)[seen > 0].max()
+        log(f"two batches at once: {one:.0f} s -> {time.time() - t:.0f} s on {len(some)} sequences, largest difference {gap:.1e}")
+        return 2 if gap < 1e-2 else 1
+    except Exception as e:  # noqa: BLE001
+        log("one batch at a time:", repr(e)[:300])
+        return 1
 
 
 def predict(model, tok, head, order, spec, texts, groups, log=log, refs=None):
@@ -145,13 +232,14 @@ def predict(model, tok, head, order, spec, texts, groups, log=log, refs=None):
     names, unknown, sep = cfg.get("names"), cfg.get("unknown"), int(cfg["separator"])
     cut = lambda t: [x or [tok.eos_token_id] for x in tok(list(t), add_special_tokens=False, truncation=True, max_length=int(spec.get("max_pass_len", 448)))["input_ids"]]
     ids, groups, n, pad = cut(texts), np.asarray(groups), len(texts), tok.pad_token_id if tok.pad_token_id is not None else 0
-    shown, has = np.zeros((n, 18)), np.zeros(n, bool)
+    shown, has, streams = np.zeros((n, 18)), np.zeros(n, bool), 0
     temp = float(spec.get("temp", 1.0))
     if refs is not None and names:
         seqs = twins_in_front(groups, ids, refs["lists"], cut(refs["text"]), refs["label"], refs["guess"], names, unknown, sep, int(spec.get("max_k_shown", 4)), int(spec.get("most", 7)), int(spec.get("length", 1408)))
         log(f"labelled twins in front: {len(seqs)} sequences, {sum(len(s) for s, _ in seqs)} tokens")
         if seqs:
-            lp, seen = read(model, head, seqs, n, pad, log=log)
+            streams = streams or two_at_once(model, head, seqs, n, pad, log)
+            lp, seen = read(model, head, seqs, n, pad, log=log, streams=streams)
             has = seen > 0
             shown[has] = lsm(lp[has][:, order] / temp)
     cl = clusters_of(groups, [len(x) for x in ids], int(spec.get("max_k", 6)), int(spec.get("max_cluster_tokens", 1400)), 2 if names else 1)
@@ -160,7 +248,8 @@ def predict(model, tok, head, order, spec, texts, groups, log=log, refs=None):
     log(f"{n} passages in {len(cl)} clusters, {len(seqs)} sequences, {sum(len(s) for s, _ in seqs)} tokens")
     plain, seen = np.zeros((n, 18)), np.zeros(n)
     if seqs:
-        lp, seen = read(model, head, seqs, n, pad, log=log)
+        streams = streams or two_at_once(model, head, seqs, n, pad, log)
+        lp, seen = read(model, head, seqs, n, pad, log=log, streams=streams)
         plain[seen > 0] = lsm(lp[seen > 0][:, order] / temp)
     assert ((seen > 0) | has).all()
     multi = np.zeros(n, bool)

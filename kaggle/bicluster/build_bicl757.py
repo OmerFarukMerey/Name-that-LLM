@@ -550,6 +550,14 @@ print("Bi-Cluster readers:", [(s["name"], s.get("w"), s.get("temp"), s.get("lam"
 '''
 
 
+OWN = '''# readers trained further by us (private kernels, exp106)
+import glob
+for _s in BICL_SPECS:
+    if _s["name"] in __OWN__:
+        _k, _d = __OWN__[_s["name"]]
+        _s["ckpt"] = os.path.dirname(sorted(glob.glob(f"/kaggle/input/**/{_k}/{_d}/meta.json", recursive=True))[0])
+'''
+
 # Time limits of the stages after the base ensemble (hours since the notebook started). The public line has none: a slow
 # session (mounts at 40 MB/s instead of 200) runs past 9 hours and scores nothing (#149, #150, #160, #163). Every stage
 # already keeps the last checked file when its worker fails, so stopping the worker is enough.
@@ -610,7 +618,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -673,8 +681,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         assert src.count(old) == 1 and old.count("\n") == 2, old
         cells[run] = dict(cells[run], source=src.replace(old, f'        "{k}",\n        "{v}",\n'))
     # weights: reader name -> weight in the readers' average instead of the published one
-    chosen = {n: (READERS[n][0], (weights or {}).get(n, READERS[n][1]), READERS[n][2], READERS[n][3]) for n in readers}
-    assert set(weights or {}) <= set(readers)
+    chosen = {n: (READERS[n][0], (weights or {}).get(n, READERS[n][1]), (temps or {}).get(n, READERS[n][2]), READERS[n][3]) for n in readers}
+    assert set(weights or {}) | set(temps or {}) <= set(readers)
     specs = SPECS.replace("__READERS__", repr(chosen)) \
         .replace("__GEMFLASH__", repr(dict(GEMFLASH, lam=gemflash)) if gemflash > 0 else "None")
     # max_k: passages of one prompt read together (4 in the checkpoints' metadata; artkoo's public A/B: 6 is +0.001-0.002)
@@ -711,6 +719,13 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
             for x in big) + a) \
             .replace(b, '         **({"quant_4bit": True} if b == "mistral" else '
                      + "".join(f'{sp[x]!r} if b == "{x}" else ' for x in big) + "{}))\n")
+    # own (exp106): readers whose checkpoint comes from one of our training kernels, {"bicl_mistral": "ntl-tpu-mistral-qwen32:mistral/soup"};
+    # temps: their temperature on fresh passages in place of the published one
+    if own:
+        assert set(own) <= set(readers)
+        a = "for _s in BICL_SPECS:\n    assert os.path.isfile("
+        assert specs.count(a) == 1
+        specs = specs.replace(a, OWN.replace("__OWN__", repr({k: tuple(v.split(":")) for k, v in own.items()})) + a)
     smoke_cell = SMOKE
     if smoke_only:      # the commit run exercises these readers only (the others ran in earlier commits)
         a = '        if _spec.get("family"):\n'
@@ -769,6 +784,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + ("; they see each other's text only, not the markers" if content else "") + (f"; centred head at {twin}" if twin != 0.15 else "")
         + ("; repeated labels of a family inside a prompt group are separated when it is cheap (Roman Tamrazov's step)" if cheap_distinct else "")
         + (f"; the {second_look:.0%} least certain GLM decisions are taken again with Kimi-K3's likelihoods" if second_look else "")
+        + (f"; checkpoints trained further by us: {own}" if own else "")
         + ("; the base ensemble's weights fitted on fresh passages of all 18 classes" if stack else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
@@ -786,6 +802,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v20-models"]
     if second_look:
         m["kernel_sources"] = m["kernel_sources"] + [KIMI_TRAIN_KERNEL]
+    if own:
+        m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + v.split(":")[0] for v in own.values()})
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
     d = HERE / name

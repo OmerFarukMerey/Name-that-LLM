@@ -4,7 +4,9 @@
 Mixes: hand (the submissions'), global and family (exp131, cross-validated by prompt); each with b * votes, b cross-validated too.
 Judged plainly and with importance weights exp(official-style log-odds) (exp133b), clipped, mean 1 per author.
 
-    PYTHONPATH=src:experiments:kaggle/bicluster python experiments/exp137_stack_twins.py <scratch dir> <stack dir> [<stack dir> ...]
+    PYTHONPATH=src:experiments:kaggle/bicluster python experiments/exp137_stack_twins.py <scratch dir> <stack dir> [<stack dir> ...] [--votes <votes.npz of ntl-twins-model>]
+With --votes the production votes (full index, this author's answers left out) are compared too: the 18-way model and the family-fitted
+one (exp134i); the rest of the report then uses the family-fitted votes.
 """
 import sys
 
@@ -13,8 +15,11 @@ import pandas as pd
 
 import exp095_fresh_blend as F
 import exp131_fit_stack as E
+import twins
 
-S, dirs = sys.argv[1], sys.argv[2:]
+args = sys.argv[1:]
+VOTES = args.pop(args.index("--votes") + 1) if "--votes" in args else None
+S, dirs = args[0], [a for a in args[1:] if a != "--votes"]
 D = E.Data.stack(dirs)
 rows = pd.read_parquet(S + "/extraout/stack_rows.parquet")
 ids = pd.read_csv(dirs[0] + "/fresh_truth.csv", dtype={"id": str}).id
@@ -22,6 +27,15 @@ at = ids.map(dict(zip(rows.id, range(len(rows))))).to_numpy()
 z = np.load(S + "/exp134_z.npz")
 V, close = z["stack__z"][at], z["stack__closest"][at]
 assert (z["stack__y"][at] == D.y).all()
+KINDS = {"local index, 18-way": V}
+if VOTES:
+    q = np.load(VOTES, allow_pickle=False)
+    i = pd.Series(range(len(q["stack__ids"])), index=q["stack__ids"].astype(str)).loc[ids].to_numpy()
+    assert (q["stack__y"][i] == D.y).all() and q["labels"].astype(str).tolist() == list(D.labels)
+    lin, tree, fam = (q[f"stack__{k}"][i].astype(float) for k in ("linear", "trees", "trees_family"))
+    KINDS["full index, 18-way"] = (twins.centred(lin) + twins.centred(tree)) / 2
+    KINDS["full index, family-fitted"] = V = twins.combine(lin, tree, fam, D.labels)
+    close = q["stack__closest"][i]
 readers = [n for n in ("bicl_phi4", "bicl_q14", "bicl_mistral", "bicl_gemma", "bicl_qwen32", "bicl_olmo") if n in D.BICL]
 u = np.load(S + "/judge_style.npz")["stack"][at]
 u = np.exp(np.clip(u - pd.Series(u).groupby(D.y).transform("mean").to_numpy(), -3, 3))
@@ -47,7 +61,7 @@ def show(name, ref, new):
     print(f"  {name:34s} BA {ba(new):.4f} {ba(new) - ba(ref):+.4f} (se {np.std(b):.4f}) | official style {ba(new, u):.4f} {ba(new, u) - ba(ref, u):+.4f} (se {np.std(bw):.4f}) | NLL {loss(new).mean():.4f} {d.mean():+.4f} (se {g.std() / np.sqrt(len(g)):.4f})")
 
 
-def with_votes(s, seed=0, K=8):
+def with_votes(s, seed=0, K=8, V=V):
     """s + b * votes. An over- or under-confident mix would bias b, so its temperature is fitted along: softmax(s / T + c * votes),
     b = c * T; both by cross-validation over prompts. Returns the mix, b on all passages, and the loss at T's best for each b."""
     f = dict(zip(prompts, np.random.default_rng(seed).permutation(len(prompts)) % K))
@@ -88,6 +102,13 @@ for name, rs in (("small", list(E.FAST)), ("full", readers)):
         res[name, k], res[name, k + "+votes"] = s, t
         print("       NLL by b (each at its best temperature):", curve)
 hand = res["full", "hand"]
+print("\nthe votes compared, on the full hand mix")
+fam_ = twins.families(D.labels)
+inner = np.where(fam_[D.y][:, None] == fam_[None, :], 0.0, -1e9)
+for k, v in KINDS.items():
+    t, b, curve, T = with_votes(hand, V=v)
+    show(f"{k} (b {b:.2f}, T {T:.1f})", calibrated(hand), t)
+    print("       NLL by b:", curve, "| votes alone, inside the true family: accuracy", round(float(np.mean([((v + inner).argmax(1)[D.y == c] == c).mean() for c in D.cls])), 4))
 t = hand + 0.3 * V
 print("\nby closeness of the nearest prompt (full, hand, b 0.3)")
 for lo, hi in ((0, .2), (.2, .3), (.3, .4), (.4, .5), (.5, 1.01)):

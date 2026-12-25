@@ -152,10 +152,12 @@ def load_data(labels, tok, max_len):
     key, single = prompt_keys(pool, A["regroup"], log)
     n_old = len(pool)
     # exp129: sets the pool lacks ("C:" keys complete the pool's own panels); exp133: kirderf's passages on prompts outside the evaluation
+    # near_official: hashes of extra passages on official train topics; the pool itself has none, and the held-out fold must stay unseen
+    close = np.load(A["near_official"]) if A.get("near_official") and os.path.isfile(A["near_official"]) else np.zeros(0, np.uint64)
     for path in [A[k] for k in ("extra_pool", "more_rows") if A.get(k) and os.path.isfile(A[k])]:
         more = pd.read_parquet(path)
         more = more[(more.fidelity >= A["extra_min"]) & more.model.isin(labels) & more.text.str.split().str.len().between(30, 300)]
-        more = more[~more.text.map(norm).isin(held | set(pool.text.map(norm)))].reset_index(drop=True)
+        more = more[~more.text.map(norm).isin(held | set(pool.text.map(norm))) & ~np.isin(hash64(more.text), close)].reset_index(drop=True)
         log(f"extra passages {len(more)} of {more.prompt_key.nunique()} prompts ({np.isin(more.prompt_key, key).mean():.2f} joined to a prompt of the pool):",
             more.source_dataset.value_counts().to_dict())
         pool = pd.concat([pool, more.drop(columns=["prompt_key"])], ignore_index=True)

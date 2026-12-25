@@ -4,7 +4,7 @@
 
 more_rows.parquet     kirderf's generations through Kaggle's model proxy on prompts outside the evaluation. The trainer leaves
                       this author's sources out of the pool because 623 of his prompts are the `fresh` evaluation set; everything
-                      on other prompts can be learned from (CC0; both sources are public datasets).
+                      on other prompts can be learned from (CC0; both sources are public datasets). Plus exp136's new sets.
 official_folds.json   plausible definitions of "5 prompt-grouped folds" of the official passages, to find the fold that
                       tarunnn123's run6a_closest never saw (its card names fold 0 but not the rule).
 style.npz             exp133: for every passage the trainer may draw, the log-odds that its style (topic words masked) is official
@@ -45,10 +45,15 @@ def more_rows(S):
     b = b[b.prompt_id.notna() & ~b.prompt_id.isin(judged)]
     b["prompt_key"] = "K:" + b.prompt_id
     m = pd.concat([a[["text", "model", "source_dataset", "prompt_key", "n"]], b[["text", "model", "source_dataset", "prompt_key", "n"]]]).drop_duplicates("n")
+    # exp136 (build_extra2.py): r0cking's harvest of 12-25 and what jnliang's pool adds
+    e = pd.read_parquet(S + "/extraout2/extra2.parquet").rename(columns={"fidelity": "checked"})
+    e["n"] = e.text.map(norm)
+    m = pd.concat([m, e[~e.n.isin(set(m.n))]], ignore_index=True)
     m = m[m.text.str.split().str.len().between(36, 280)].reset_index(drop=True)
     # nothing on the subject of an evaluation prompt, whatever its id: the prompt's passages together against each judged passage
     texts = {"fresh": g[g.prompt_id.isin(judged)].drop_duplicates("n").text.tolist(), "exam": pd.read_parquet(S + "/dl/vault/validation_vault_2700.parquet").text.tolist(),
-             "stack": pd.read_parquet(S + "/extraout/stack_rows.parquet").text.tolist()}
+             "stack": pd.read_parquet(S + "/extraout/stack_rows.parquet").text.tolist(),
+             "official": pd.read_csv(Path(__file__).resolve().parents[2] / "data/raw/train.csv").text.tolist()}
     v = TfidfVectorizer(stop_words="english", sublinear_tf=True, min_df=2, max_df=0.05, dtype=np.float32).fit(pd.concat([m.text, pd.Series(sum(texts.values(), []))]))
     X = v.transform(m.text)
     worst = {}
@@ -60,9 +65,20 @@ def more_rows(S):
     m = m[near <= 0.35].reset_index(drop=True)
     chk = pd.read_csv(S + "/dl/oporstone/clean_pool_label_check.csv")
     fid = {(s, l): (x + 0.02) / (y + 0.02) for s, l, x, y in zip(chk.source_dataset, chk.model, chk["mean"], chk["usual"])}
-    m["fidelity"] = [fid.get(k, 1.0) for k in zip(m.source_dataset, m.model)]
+    m["fidelity"] = np.where(m.checked.notna(), m.checked, [fid.get(k, 1.0) for k in zip(m.source_dataset, m.model)])
     print(len(m), "passages of", m.prompt_key.nunique(), "prompts;", m.groupby(["source_dataset", "model"]).agg(n=("text", "size"), fidelity=("fidelity", "first")).round(2).unstack(0).to_string())
     m[["text", "model", "source_dataset", "prompt_key", "fidelity"]].to_parquet(OUT / "more_rows.parquet", index=False)
+
+
+def near_official(S, above=0.35):
+    """exp129's extra passages on prompts with an answer that close to an official passage."""
+    e = pd.read_parquet(S + "/extraout/extra_pool.parquet")
+    tr = pd.read_csv(Path(__file__).resolve().parents[2] / "data/raw/train.csv")
+    v = TfidfVectorizer(stop_words="english", sublinear_tf=True, min_df=2, max_df=0.05, dtype=np.float32).fit(pd.concat([e.text, tr.text]))
+    s = np.asarray((v.transform(e.text) @ v.transform(tr.text).T.tocsr()).max(1).todense()).ravel()
+    bad = pd.Series(s).groupby(e.prompt_key).transform("max").to_numpy() > above
+    np.save(OUT / "near_official.npy", np.array(sorted({int.from_bytes(hashlib.blake2b(t.encode(), digest_size=8).digest(), "little") for t in e.text[bad]}), np.uint64))
+    print("extra passages on official topics:", int(bad.sum()), "on", e.prompt_key[bad].nunique(), "prompts")
 
 
 def folds():
@@ -144,11 +160,13 @@ def style(S):
 
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    what = sys.argv[2:] or ["rows", "folds", "style", "refs"]
+    what = sys.argv[2:] or ["rows", "folds", "near", "style", "refs"]
     if "rows" in what:
         more_rows(sys.argv[1])
     if "folds" in what:
         folds()
+    if "near" in what:
+        near_official(sys.argv[1])
     if "style" in what:
         style(sys.argv[1])
     if "refs" in what:

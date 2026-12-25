@@ -84,42 +84,44 @@ show("the submissions' mix", hand)
 R = {}
 for name, path in new.items():
     with np.load(path, allow_pickle=False) as z:
-        i = pd.Series(range(len(z["stack__ids"])), index=z["stack__ids"].astype(str)).loc[ids].to_numpy()
-        assert (z["stack__y"][i] == D.y).all(), "other rows"
-        plain, cent, multi = (z[f"stack__{q}"][i] for q in ("plain", "cent", "multi"))
         hybrid = "stack__fwd" in z.files
-        r = {"plain": plain.astype(float)}
-        if hybrid:
-            r["alone"] = cent.astype(float)
-        if "stack__shown" in z.files:
-            has = z["stack__has"][i]
-            r["shown"] = np.where(has[:, None], z["stack__shown"][i], plain).astype(float)
-            r["both"] = (r["plain"] + r["shown"]) / 2
-            print(f"\n{name}: {has.mean():.3f} of the passages were read with labelled answers beside them")
-        else:
-            print(f"\n{name}")
+        has = z["stack__has"][pd.Series(range(len(z["stack__ids"])), index=z["stack__ids"].astype(str)).loc[ids].to_numpy()] if "stack__has" in z.files else np.zeros(len(D.y), bool)
+    kinds = ["plain"] + (["alone"] if hybrid else []) + (["shown", "both"] if has.any() else [])
+    got = {}
+    for q in kinds:
+        got[q], y = E.reading(path, ids, q)
+        assert (y == D.y).all(), "other rows"
+    r = {q: v["plain"] for q, v in got.items()}
+    print(f"\n{name}" + (f": {has.mean():.3f} of the passages were read with labelled answers beside them" if has.any() else ""))
     for q, s in r.items():
         show(f"alone: {q}", s)
-    if "shown" in r:
+    if has.any():
         h = np.flatnonzero(has)
-        print(f"  where labelled answers were found: accuracy plain {np.mean(r['plain'][h].argmax(1) == D.y[h]):.4f}, shown {np.mean(r['shown'][h].argmax(1) == D.y[h]):.4f}, both {np.mean(r['both'][h].argmax(1) == D.y[h]):.4f}")
-    R[name] = r, cent.astype(float), multi, hybrid
+        print("  where labelled answers were found: accuracy " + ", ".join(f"{q} {np.mean(r[q][h].argmax(1) == D.y[h]):.4f}" for q in ("plain", "shown", "both")))
+    R[name] = r, got[kinds[0]]["cent"], got[kinds[0]]["multi"], hybrid
     if name in D.BICL:
         show("  the published one alone", D.BICL[name]["plain"])
         for q in [q for q in r if q != "alone"]:
             old = D.BICL[name]
-            D.BICL[name] = dict(old, plain=F.lsm(r[q]), cent=F.lsm(cent.astype(float)), multi=multi)
+            D.BICL[name] = got[q]
             Y, _, w = D.terms(readers)
             show(f"in its place in the mix: {q}", np.tensordot(w, Y, 1), hand)
             D.BICL[name] = old
+    if hybrid:                                              # the retrained 27B reader in the public one's place in the base blend
+        old = D.LP["r27"]
+        show("  the public 27B reader alone", old)
+        for q in r:
+            D.LP["r27"] = E.R27_W * r[q]
+            Y, _, w = D.terms(readers)
+            show(f"in the public 27B reader's place: {q}", np.tensordot(w, Y, 1), hand)
+        D.LP["r27"] = old
     for q, s in r.items():
-        s = F.lsm(s)
         t, (T, c) = added(hand, s - s.mean(1, keepdims=True))
         show(f"added to the mix: {q} (T {T:.1f}, coefficient {c:.1f}, i.e. {c * T / (1 + c * T):.0%})", t, hand)
 # everything new at once: replaced where the mix has the reader, then the added ones; learned weights over all of it
 best = {name: ("both" if "both" in r[0] else "plain") for name, r in R.items()}
 for name, (r, cent, multi, hybrid) in R.items():
-    D.BICL[name] = dict(plain=F.lsm(r[best[name]]), cent=F.lsm(cent) if not hybrid else np.zeros_like(cent), multi=multi & (not hybrid), rows=np.ones(len(D.y), bool))
+    D.BICL[name] = dict(plain=F.lsm(r[best[name]]), cent=cent, multi=multi, rows=np.ones(len(D.y), bool))
     E.WEIGHTS.setdefault(name, 0.6)
 every = readers + [name for name in R if name not in readers]
 out, lams = E.cross(D, every, reps=1)

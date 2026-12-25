@@ -11,6 +11,8 @@ Writes the fitted parts for kaggle/bicluster/stack_mix.py.
 
     PYTHONPATH=src:experiments:kaggle/bicluster python experiments/exp131_fit_stack.py <out.json> <stack dir> [<stack dir> ...] [--style]
 --style: passages count by how official they look (exp133b), in the fit and in the choice of the penalty.
+--reader <name>=<eval_*.npz of a TPU session>[:plain|alone|shown|both] (may be repeated): retrained readers, see take_in. A new one gets a
+part of its own in front: the passages it did not read fall back to the part without it.
 """
 import json
 import sys
@@ -87,6 +89,44 @@ class Data:
         where = {p: np.flatnonzero(self.prompt == p) for p in ups}
         rng = np.random.default_rng(1)
         return [np.concatenate([where[p] for p in rng.choice(ups, len(ups))]) for _ in range(n)]
+
+
+R27_W = 2.2                                                             # infer.py's weight of the public 27B stage inside the base blend
+
+
+def reading(path, ids, which="both", rows="stack"):
+    """One reading of a TPU session's evaluation file (tpu_run.py) for the given passages: dict(plain, cent, multi). which: plain (with the
+    rest of the group), alone (27B reader only), shown (beside labelled answers, where some were found, else plain), both (their mean)."""
+    with np.load(path, allow_pickle=False) as z:
+        i = pd.Series(range(len(z[rows + "__ids"])), index=z[rows + "__ids"].astype(str)).loc[ids].to_numpy()
+        plain, cent, multi = (z[f"{rows}__{k}"][i] for k in ("plain", "cent", "multi"))
+        hybrid = rows + "__fwd" in z.files
+        has = z[rows + "__has"][i] if rows + "__has" in z.files else np.zeros(len(i), bool)
+        shown = np.where(has[:, None], z[rows + "__shown"][i], plain) if has.any() else plain
+        y = z[rows + "__y"][i]
+    plain, cent, shown = (v.astype(np.float64) for v in (plain, cent, shown))
+    if which == "alone":
+        assert hybrid, "only the 27B reader reads every passage alone in the evaluation"
+        v = cent
+    else:
+        v = {"plain": plain, "shown": shown, "both": (plain + shown) / 2}[which]
+    return dict(plain=F.lsm(v), cent=np.zeros_like(cent) if hybrid else F.lsm(cent), multi=multi & (not hybrid), rows=np.ones(len(i), bool)), y
+
+
+def take_in(D, ids, specs, rows="stack"):
+    """specs: ["bicl_q38=<eval file>:both", "r27=<eval file>:alone", ...]: a reader of the mix is replaced, another one added; "r27"
+    stands for the public 27B stage of the base blend."""
+    for s in specs:
+        name, rest = s.split("=", 1)
+        path, which = rest.rsplit(":", 1) if rest.rsplit(":", 1)[-1] in ("plain", "alone", "shown", "both") else (rest, "both")
+        r, y = reading(path, ids, which, rows)
+        assert (y == D.y).all(), "other rows or another order of the labels"
+        if name == "r27":
+            D.LP["r27"] = R27_W * r["plain"]
+        else:
+            D.BICL[name] = r
+            WEIGHTS.setdefault(name, 0.6)
+    return D
 
 
 def blocks(X, labels):
@@ -176,11 +216,21 @@ def compare(D, ref, new, boots, inside=False):
 
 
 def main():
-    out_file, dirs = sys.argv[1], [a for a in sys.argv[2:] if a != "--style"]
+    args, new = sys.argv[2:], []
+    while "--reader" in args:
+        i = args.index("--reader")
+        new.append(args[i + 1])
+        del args[i : i + 2]
+    out_file, dirs = sys.argv[1], [a for a in args if a != "--style"]
     D, V = Data.stack(dirs), Data.kirderf()
-    weight = official_likeness(D, pd.read_csv(dirs[0] + "/fresh_truth.csv", dtype={"id": str}).id.tolist()) if "--style" in sys.argv else None
-    readers = [n for n in WEIGHTS if n in D.BICL]
-    readers = [n for n in ("bicl_phi4", "bicl_q14", "bicl_mistral", "bicl_gemma", "bicl_qwen32", "bicl_olmo") if n in readers]
+    ids = pd.read_csv(dirs[0] + "/fresh_truth.csv", dtype={"id": str}).id.tolist()
+    weight = official_likeness(D, ids) if "--style" in sys.argv else None
+    old = [n for n in ("bicl_phi4", "bicl_q14", "bicl_mistral", "bicl_gemma", "bicl_qwen32", "bicl_olmo") if n in D.BICL]
+    if new:
+        take_in(D, ids, new)
+        take_in(V, pd.read_csv(S + "/fe_s3/fresh_truth.csv", dtype={"id": str}).id.tolist(), new, "fresh")
+    added = [n for n in D.BICL if n not in old]
+    readers = old + added
     bs = D.boots()
     print(len(D.y), "passages,", len(np.unique(D.prompt)), "prompts,", len(D.cls), "classes; readers", readers)
     print("\nalone (balanced accuracy)")
@@ -214,7 +264,7 @@ def main():
         s, _ = M.score(q, V.labels, V.LP, V.BICL)
         print(f"  {'family' if fam else 'global':7s} BA {V.ba(s):.4f}, inside {V.ba(s, inside=True):.4f}, NLL inside {V.nll(s, True):.4f} | all 18 {compare(V, hand, s, vb)} | inside {compare(V, hand, s, vb, True)}")
     parts = []
-    for name, rs in (("full", readers), ("small", list(FAST))):
+    for name, rs in ([("all", readers)] if added else []) + [("full", old), ("small", list(FAST))]:
         q, (names, w0, g, w, fams) = part(name, D, rs, weight=weight)
         parts.append(q)
         print(f"\n{name}: penalty {q['lam']:g}; term, hand-set, global | family weights " + " ".join(fams))

@@ -9,7 +9,8 @@ rule (the large readers skip prompt groups that the small mix leaves without a p
 weights fitted here, judged on kirderf's 1,460 passages (12 classes, other prompts, other route) with the members both have.
 Writes the fitted parts for kaggle/bicluster/stack_mix.py.
 
-    PYTHONPATH=src:experiments:kaggle/bicluster python experiments/exp131_fit_stack.py <out.json> <stack dir> [<stack dir> ...]
+    PYTHONPATH=src:experiments:kaggle/bicluster python experiments/exp131_fit_stack.py <out.json> <stack dir> [<stack dir> ...] [--style]
+--style: passages count by how official they look (exp133b), in the fit and in the choice of the penalty.
 """
 import json
 import sys
@@ -100,15 +101,16 @@ def blocks(X, labels):
     return np.concatenate([X] + parts), names
 
 
-def fit_family(XF, y, w0, n, lam):
+def fit_family(XF, y, w0, n, lam, weight=None):
     k = len(w0)
-    g = fit(XF[:k], y, w0, np.maximum(w0, 0.02), 1e-3, nonneg=k)
+    g = fit(XF[:k], y, w0, np.maximum(w0, 0.02), 1e-3, nonneg=k, weight=weight)
     size = np.concatenate([np.maximum(g, 0.02)] * (1 + n))
-    return g, fit(XF, y, np.concatenate([g, np.zeros(k * n)]), size, lam)
+    return g, fit(XF, y, np.concatenate([g, np.zeros(k * n)]), size, lam, weight=weight)
 
 
-def choose(XF, y, prompt, w0, n, seed=0):
-    """The penalty by four prompt-grouped folds inside the given passages."""
+def choose(XF, y, prompt, w0, n, seed=0, weight=None):
+    """The penalty by four prompt-grouped folds inside the given passages. weight: how much every passage counts."""
+    u = np.ones(len(y)) if weight is None else weight / weight.mean()
     ups = np.unique(prompt)
     fold = dict(zip(ups, np.random.default_rng(seed).permutation(len(ups)) % 4))
     k = np.array([fold[p] for p in prompt])
@@ -117,13 +119,13 @@ def choose(XF, y, prompt, w0, n, seed=0):
         v = 0.0
         for f in range(4):
             a, b = k != f, k == f
-            s = np.tensordot(fit_family(XF[:, a], y[a], w0, n, lam)[1], XF[:, b], 1)
-            v += -F.lsm(s)[np.arange(b.sum()), y[b]].sum()
+            s = np.tensordot(fit_family(XF[:, a], y[a], w0, n, lam, None if weight is None else weight[a])[1], XF[:, b], 1)
+            v += -(u[b] * F.lsm(s)[np.arange(b.sum()), y[b]]).sum()
         loss.append(v / len(y))
     return LAMS[int(np.argmin(loss))], loss
 
 
-def cross(D, readers, reps=2, K=8):
+def cross(D, readers, reps=2, K=8, weight=None):
     X, names, w0 = D.terms(readers)
     XF, fams = blocks(X, D.labels)
     ups, out = np.unique(D.prompt), {"hand": [np.tensordot(w0, X, 1)] * reps, "global": [], "family": []}
@@ -134,19 +136,29 @@ def cross(D, readers, reps=2, K=8):
         g, h = np.zeros(X.shape[1:]), np.zeros(X.shape[1:])
         for f in range(K):
             a, b = k != f, k == f
-            lam, _ = choose(XF[:, a], D.y[a], D.prompt[a], w0, len(fams), seed=f)
+            u = None if weight is None else weight[a]
+            lam, _ = choose(XF[:, a], D.y[a], D.prompt[a], w0, len(fams), seed=f, weight=u)
             picked.append(lam)
-            wg, wf = fit_family(XF[:, a], D.y[a], w0, len(fams), lam)
+            wg, wf = fit_family(XF[:, a], D.y[a], w0, len(fams), lam, u)
             g[b], h[b] = np.tensordot(wg, X[:, b], 1), np.tensordot(wf, XF[:, b], 1)
         out["global"].append(g), out["family"].append(h)
     return out, {l: picked.count(l) for l in LAMS}
 
 
-def part(name, D, readers, family=True):
+def official_likeness(D, ids, low=0.1, high=6.0):
+    """How much a stack passage looks like the competition's own (exp133b), 1 on average for every author."""
+    st = pd.read_parquet(S + "/extraout/stack_rows.parquet")
+    u = np.load(S + "/judge_style.npz")["stack"][pd.Series(range(len(st)), index=st.id).loc[ids].to_numpy()]
+    by = lambda v: pd.Series(v).groupby(D.y).transform("mean").to_numpy()
+    u = np.exp(np.clip(u - by(u), -3, 3))
+    return np.clip(u / by(u), low, high)
+
+
+def part(name, D, readers, family=True, weight=None):
     X, names, w0 = D.terms(readers)
     XF, fams = blocks(X, D.labels)
-    lam, loss = choose(XF, D.y, D.prompt, w0, len(fams))
-    g, w = fit_family(XF, D.y, w0, len(fams), lam)
+    lam, loss = choose(XF, D.y, D.prompt, w0, len(fams), weight=weight)
+    g, w = fit_family(XF, D.y, w0, len(fams), lam, weight)
     w = w if family else np.concatenate([g, np.zeros(len(g) * len(fams))])
     n = len(names)
     terms = [[names[i], float(w[i]), {f: float(w[n * (1 + j) + i]) for j, f in enumerate(fams)} if family else {}] for i in range(n)]
@@ -164,8 +176,9 @@ def compare(D, ref, new, boots, inside=False):
 
 
 def main():
-    out_file, dirs = sys.argv[1], sys.argv[2:]
+    out_file, dirs = sys.argv[1], [a for a in sys.argv[2:] if a != "--style"]
     D, V = Data.stack(dirs), Data.kirderf()
+    weight = official_likeness(D, pd.read_csv(dirs[0] + "/fresh_truth.csv", dtype={"id": str}).id.tolist()) if "--style" in sys.argv else None
     readers = [n for n in WEIGHTS if n in D.BICL]
     readers = [n for n in ("bicl_phi4", "bicl_q14", "bicl_mistral", "bicl_gemma", "bicl_qwen32", "bicl_olmo") if n in readers]
     bs = D.boots()
@@ -177,7 +190,7 @@ def main():
         print(f"  {n:18s} {np.mean(r):.4f} | " + " ".join(f"{D.labels[c]}:{v:.2f}" for c, v in zip(D.cls, r)))
     res = {}
     for name, rs in (("small", list(FAST)), ("full", readers)):
-        res[name], lams = cross(D, rs)
+        res[name], lams = cross(D, rs, weight=weight)
         hand = res[name]["hand"][0]
         print(f"\n{name}: {len(rs)} readers; penalties chosen {lams}")
         for k, v in res[name].items():
@@ -197,12 +210,12 @@ def main():
     print(f"\nfitted here, judged on {len(V.y)} passages of kirderf ({len(V.cls)} classes) with the common members {common}")
     print(f"  hand    BA {V.ba(hand):.4f}, inside its classes {V.ba(hand, inside=True):.4f}, NLL inside {V.nll(hand, True):.4f}")
     for fam in (False, True):
-        q, _ = part("t", D, common, family=fam)
+        q, _ = part("t", D, common, family=fam, weight=weight)
         s, _ = M.score(q, V.labels, V.LP, V.BICL)
         print(f"  {'family' if fam else 'global':7s} BA {V.ba(s):.4f}, inside {V.ba(s, inside=True):.4f}, NLL inside {V.nll(s, True):.4f} | all 18 {compare(V, hand, s, vb)} | inside {compare(V, hand, s, vb, True)}")
     parts = []
     for name, rs in (("full", readers), ("small", list(FAST))):
-        q, (names, w0, g, w, fams) = part(name, D, rs)
+        q, (names, w0, g, w, fams) = part(name, D, rs, weight=weight)
         parts.append(q)
         print(f"\n{name}: penalty {q['lam']:g}; term, hand-set, global | family weights " + " ".join(fams))
         for i, n in enumerate(names):

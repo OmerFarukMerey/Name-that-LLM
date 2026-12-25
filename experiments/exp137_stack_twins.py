@@ -90,12 +90,15 @@ print(len(D.y), "passages,", len(prompts), "prompts; readers", readers, "| close
 res = {}
 for name, rs in (("small", list(E.FAST)), ("full", readers)):
     out, lams = E.cross(D, rs, reps=1)
+    if name == "full":                                              # the same fits with every passage counting by its official style
+        out["family, by style"] = E.cross(D, rs, reps=1, weight=u)[0]["family"]
     hand = out["hand"][0]
     print(f"\n{name} ({len(rs)} readers), penalties {lams}")
     print(f"  hand                               BA {ba(hand):.4f} | official style {ba(hand, u):.4f} | NLL {loss(hand).mean():.4f}")
-    for k in ("global", "family"):
-        show(k, hand, out[k][0])
-    for k in ("hand", "global", "family"):
+    for k in out:
+        if k != "hand":
+            show(k, hand, out[k][0])
+    for k in out:
         s = out[k][0]
         t, b, curve, T = with_votes(s)
         show(f"{k} + votes (b {b:.2f}, T {T:.1f})", calibrated(s), t)

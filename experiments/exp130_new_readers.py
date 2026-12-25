@@ -33,13 +33,14 @@ def prep(X, labels, idx):
     return Z, np.concatenate([Z] + parts), len(parts)
 
 
-def fit(x, y, start, size, lam, nonneg=0):
+def fit(x, y, start, size, lam, nonneg=0, weight=None):
     k = np.arange(len(y))
+    u = np.ones(len(y)) if weight is None else weight / weight.mean()
 
     def fun(w):
         P = np.exp(F.lsm(np.tensordot(w, x, 1)))
-        g = np.array([((P * a).sum(1) - a[k, y]).mean() for a in x])
-        return -np.log(P[k, y]).mean() + lam * (((w - start) / size) ** 2).sum(), g + 2 * lam * (w - start) / size ** 2
+        g = np.array([(u * ((P * a).sum(1) - a[k, y])).mean() for a in x])
+        return -(u * np.log(P[k, y])).mean() + lam * (((w - start) / size) ** 2).sum(), g + 2 * lam * (w - start) / size ** 2
 
     return minimize(fun, start, jac=True, method="L-BFGS-B", bounds=[(0, None)] * nonneg + [(None, None)] * (len(start) - nonneg)).x
 

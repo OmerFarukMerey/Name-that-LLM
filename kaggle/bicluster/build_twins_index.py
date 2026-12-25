@@ -2,7 +2,7 @@
 
 Index: every public passage with a prompt that two or more models answered: the clean pool, the extra sets of exp129, kirderf's
 generations and the 18-class set of exp129 (it is a test set for everything else, but its answers may serve as twins for hidden
-prompts). Model: fitted on pool passages, their own prompt and their own source left out.
+prompts), and the official training passages. Model: fitted on pool passages, their own prompt and their own source left out.
 
     PYTHONPATH=src:experiments:kaggle/bicluster python kaggle/bicluster/build_twins_index.py [--dry]     -> ntl-twins-index
 Output: index/ (twins.Index.save), passages.parquet (its texts), model.npz (linear weights), trees.txt (LightGBM), report.json
@@ -45,11 +45,12 @@ g = g[(g.passed_filter == True) & (g.finish.fillna("stop") == "stop") & g.text.n
 d = pd.DataFrame(dict(text=g.text, model=g.model, source="kirderf/ntl-proxy-gens", key="K:" + g.prompt_id.astype(str)))
 e2 = pd.read_parquet(find("extra2.parquet"))                       # exp136
 e = pd.DataFrame(dict(text=e2.text, model=e2.model, source=e2.source_dataset, key=e2.prompt_key.astype(str)))
-p = pd.concat([d, a, b, c, e], ignore_index=True)                   # kirderf's own prompt ids win over the pool's for his passages
+# the official passages: a hidden prompt has a near twin among the 150 in about one case of forty, and no reference is better
+o = pd.DataFrame(dict(text=tr.text, model=tr.model, source="official", key="T:" + tr.prompt_id.astype(str)))
+p = pd.concat([o, d, a, b, c, e], ignore_index=True)                # kirderf's own prompt ids win over the pool's for his passages
 p["n"] = p.text.map(norm)
-official = set(tr.text.map(norm))
 n = p.text.str.split().str.len()
-p = p[(p.key != "") & p.model.isin(labels) & n.between(36, 280) & ~p.n.isin(official)].drop_duplicates("n")
+p = p[(p.key != "") & p.model.isin(labels) & n.between(36, 280)].drop_duplicates("n")
 size = p.groupby("key").model.transform("nunique")
 p = p[size >= 2].drop(columns="n").reset_index(drop=True)
 say("index:", len(p), "passages,", p.key.nunique(), "prompts;", p.source.value_counts().head(8).to_dict())
@@ -86,8 +87,9 @@ json.dump(rep, open("/kaggle/working/report.json", "w"), indent=1)
 say("REPORT", json.dumps(rep))
 # the saved index gives the same votes as the one in memory
 back = twins.Index.load("/kaggle/working/index")
-t = tr.text.iloc[:40]
-f1, f2 = (twins.features(i.pairs(t), len(t), i.labels)[0] for i in (ix, back))
+t, h = tr.text.iloc[:40], ix.group[np.arange(40)]                   # the official passages come first in the index
+assert p.source.iloc[:40].eq("official").all() and p.text.iloc[:40].tolist() == t.tolist()
+f1, f2 = (twins.features(i.pairs(t, home=h), len(t), i.labels)[0] for i in (ix, back))
 assert np.allclose(f1, f2, atol=1e-5)
 say("reload ok")
 '''

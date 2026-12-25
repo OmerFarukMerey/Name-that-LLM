@@ -592,6 +592,37 @@ def own_ngram():
         log("OWN N-GRAM MODEL SKIPPED:", repr(_e)[:300])
 
 
+def own_encoder(name, kernel):
+    """An encoder trained on the whole pool (enc_pool.py, exp153), read by a process of its own from a training kernel's output."""
+    try:
+        import glob
+        import subprocess
+
+        work = f"/kaggle/temp/{name}"
+        os.makedirs(work, exist_ok=True)
+        pd.DataFrame({"id": test.id.astype(str).values, "text": test.text.fillna("").values}).to_csv(f"{work}/query.csv", index=False)
+        folder = os.path.dirname(sorted(glob.glob(f"/kaggle/input/**/{kernel}/**/head.npz", recursive=True))[0])
+        gc.collect()
+        torch.cuda.empty_cache()
+        subprocess.run([sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "enc_read.py"), f"{work}/query.csv", folder, f"{work}/out.npz"],
+                       check=True, timeout=1800, env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false"))
+        z = np.load(f"{work}/out.npz", allow_pickle=False)
+        assert z["ids"].astype(str).tolist() == test.id.astype(str).tolist() and z["labels"].astype(str).tolist() == list(LABELS)
+        assert z["lp"].shape == (len(test), 18) and np.isfinite(z["lp"]).all()
+        OWN[name] = z["lp"].astype(np.float64)
+        log(f"own encoder {name}: {len(test)} passages")
+    except Exception as _e:  # noqa: BLE001
+        log(f"OWN ENCODER {name} SKIPPED:", repr(_e)[:300])
+
+
+def add_own(P, name, w):
+    if name not in OWN or not w:
+        return P
+    Q = rowsoftmax(np.log(np.maximum(P, 1e-15)) + w * OWN[name])
+    log(f"own {name} at {w}:", int((Q.argmax(1) != P.argmax(1)).sum()), f"/ {len(P)} decisions change")
+    return Q
+
+
 def add_ngram(P, w, instead):
     if "ngram" not in OWN or not w:
         return P
@@ -605,6 +636,40 @@ def add_ngram(P, w, instead):
 
 
 own_ngram()
+'''
+
+ENC_READ = '''%%writefile enc_read.py
+"""Log-probabilities of an encoder trained by enc_pool.py: query.csv (id, text), model folder, out.npz."""
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import torch
+
+import enc_pool
+
+t = time.time()
+q = pd.read_csv(sys.argv[1], dtype={"id": str})
+r = enc_pool.Reader(sys.argv[2], "cuda:0" if torch.cuda.is_available() else "cpu")
+lp = r(q.text.fillna("").astype(str).tolist())
+assert lp.shape == (len(q), 18) and np.isfinite(lp).all()
+np.savez(sys.argv[3], ids=q.id.to_numpy(dtype="U"), labels=np.array(r.labels), lp=lp.astype(np.float32))
+print(f"own encoder: {len(q)} passages in {time.time() - t:.0f} s", flush=True)
+'''
+
+SMOKE_ENC = r'''# Commit-run check of the own encoder on the scoring image (these passages are in its training).
+if FAST_COMMIT:
+    import glob, os, subprocess, sys
+    import numpy as np, pandas as pd
+    _tr = pd.read_csv(Path(DATA) / "train.csv", dtype={"id": str}).groupby("model").sample(12, random_state=2).reset_index(drop=True)
+    os.makedirs("/kaggle/temp/enc-smoke", exist_ok=True)
+    _tr[["id", "text"]].to_csv("/kaggle/temp/enc-smoke/query.csv", index=False)
+    subprocess.run([sys.executable, "-u", "enc_read.py", "/kaggle/temp/enc-smoke/query.csv", os.path.dirname(sorted(glob.glob("/kaggle/input/**/__KERNEL__/**/head.npz", recursive=True))[0]), "/kaggle/temp/enc-smoke/out.npz"], check=True)
+    _z = np.load("/kaggle/temp/enc-smoke/out.npz", allow_pickle=False)
+    _acc = float((_z["labels"].astype(str)[_z["lp"].argmax(1)] == _tr.model.to_numpy()).mean())
+    assert _z["ids"].astype(str).tolist() == _tr.id.tolist() and _acc > __LEAST__, _acc
+    print(f"own encoder smoke ok: {_acc:.3f} of {len(_tr)} train rows", flush=True)
 '''
 
 SMOKE_NGRAM = r'''# Commit-run check of the own n-gram model on the scoring image (these passages are in its training: nearly all must be right).
@@ -765,7 +830,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, r27_from=None, ngram=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, r27_from=None, ngram=None, encoder=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -811,9 +876,12 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         line = line[4:]
         if ngram:
             line = f"add_ngram({line}, {float(ngram.get('w', 0.0))}, {bool(ngram.get('instead'))})"
+        if encoder:     # {"from": "<training kernel>", "w": weight}
+            assert ngram, "the encoder's code comes with the n-gram option"
+            line = f"add_own({line}, 'mbert', {float(encoder.get('w', 0.0))})"
         if twins:
             line = f"twins_vote({line}, {float(twins['b'])}, {twins.get('which', 'trees')!r})"
-        mix = mix[:i] + (NGRAM + "\n\n" if ngram else "") + (TWINS if twins else "") + f"P = {line}\n" + mix[j:]
+        mix = mix[:i] + (NGRAM + "\n\n" if ngram else "") + (f"own_encoder('mbert', {encoder['from']!r})\n\n\n" if encoder else "") + (TWINS if twins else "") + f"P = {line}\n" + mix[j:]
     swap(cells, inf, 'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n',
          'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n' + runner)
     old = cells[inf]["source"]
@@ -935,8 +1003,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
     after_run += [code(SMOKE_TWINS.replace("__WHICH__", twins.get("which", "trees")))] if twins else []
     after_run += [code(SMOKE_NGRAM)] if ngram else []
+    after_run += [code(SMOKE_ENC.replace("__KERNEL__", encoder["from"]).replace("__LEAST__", str(encoder.get("least", 0.7))))] if encoder else []
     learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
     learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py", "twins_refs.py")] if twins or looked_up else []
+    learned += [code("%%writefile enc_pool.py\n" + (HERE / "enc_pool.py").read_text(encoding="utf-8")), code(ENC_READ)] if encoder else []
     learned += [code("%%writefile ngram_own.py\n" + (HERE / "ngram_own.py").read_text(encoding="utf-8"))] if ngram else []
     learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 or fast27 else []
     inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
@@ -999,6 +1069,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
     if twins or looked_up:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"] + (["omerfarukmerey/ntl-twins-model"] if twins and twins.get("which") == "family" else [])
+    if encoder:
+        m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + encoder["from"]]
     if ngram:
         m["dataset_sources"] = m["dataset_sources"] + ["omerfarukmerey/ntl-ngram-own"]
     if r27_from:

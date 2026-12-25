@@ -5,12 +5,16 @@
 1. read the base ahead into the page cache while the data is tokenised;
 2. check: the published reader, read here in bf16, must reproduce its known accuracy on the fresh rows (or the run stops
    before it spends the session);
-3. stage 1: the pool (clusters of 1-4 answers per prompt) with the official passages mixed in, cosine schedule fitted to
-   the time left; stage 2: a few passes over the official passages at a low rate; EMA weights throughout;
-4. balanced accuracy and NLL on two sets no reader has seen: 1,460 rows of kirderf's generations (12 classes, the
-   pipeline's own prompt groups) and jamesweatherhead's 2,700-passage exam (18 classes, used for evaluation only).
+3. stage 1: the pool (clusters of 1-6 answers per prompt) with the official passages mixed in, cosine schedule fitted to
+   the time left; optional "close" stage: the pool passages that look most official (exp133); stage 2: a few passes over
+   the official passages at a low rate; EMA weights throughout;
+4. balanced accuracy and NLL on sets no reader has seen: 1,460 rows of kirderf's generations (12 classes, the
+   pipeline's own prompt groups), jamesweatherhead's 2,700-passage exam (18 classes, used for evaluation only), and, for a
+   published reader that left a fold of the official passages out ("folds"), that fold: it is recognised by the reader's
+   own accuracy, stays out of the training, and only the last checkpoint ("all") learns it.
 Checkpoints go to <out>/<tag> in the published layout, evaluation log-probabilities to <out>/eval_<tag>.npz.
 """
+import hashlib
 import json
 import os
 import sys
@@ -55,6 +59,43 @@ def memory():
 PAIRS = None
 
 
+def hash64(texts):
+    return np.array([int.from_bytes(hashlib.blake2b(str(t).encode(), digest_size=8).digest(), "little") for t in texts], np.uint64)
+
+
+def official_style(texts, y):
+    """exp133: log-odds that a passage is official rather than from the pool (topic words masked), centred per label; 0 without one."""
+    if not (A.get("style_file") and os.path.isfile(A["style_file"])):
+        return None
+    with np.load(A["style_file"], allow_pickle=False) as z:
+        names, value = z["h"], z["s"].astype(np.float64)
+    h = hash64(texts)
+    at = np.minimum(np.searchsorted(names, h), len(names) - 1)
+    ok = names[at] == h
+    s = pd.Series(np.where(ok, value[at], np.nan))
+    s = (s - s.groupby(y).transform("mean")).fillna(0.0).to_numpy()
+    log(f"official style known for {ok.mean():.3f} of the passages; quantiles", np.quantile(s, [0.05, 0.25, 0.5, 0.75, 0.95]).round(2).tolist())
+    return s
+
+
+def likeness(s, y, power, lo, hi):
+    """Importance of a passage by its style, 1 on average within its label."""
+    v = pd.Series(np.exp(np.clip(power * s, -8, 8)))
+    return np.clip((v / v.groupby(y).transform("mean")).to_numpy(), lo, hi)
+
+
+def test_groups(prompt, seed):
+    """Every prompt's answers in groups of 1-4, the sizes of the hidden test."""
+    g, k, out = np.random.default_rng(seed), 0, np.zeros(len(prompt), np.int64)
+    for _, idx in sorted(pd.Series(prompt).groupby(np.asarray(prompt)).indices.items()):
+        idx = g.permutation(idx)
+        while len(idx):
+            n = int(g.choice([1, 2, 3, 4], p=[0.30, 0.30, 0.25, 0.15]))
+            out[idx[:n]] = k
+            idx, k = idx[n:], k + 1
+    return out
+
+
 def load_data(labels, tok, max_len):
     ix = {l: i for i, l in enumerate(labels)}
     enc = lambda s: [e.ids[:max_len] for e in tok.encode_batch([str(t) for t in s], add_special_tokens=False)]
@@ -63,18 +104,13 @@ def load_data(labels, tok, max_len):
     fresh = pd.read_csv(A["fresh_test"], dtype={"id": str}).merge(pd.read_csv(A["fresh_truth"], dtype={"id": str}).drop(columns=["text"], errors="ignore"), on="id")
     z = np.load(A["fresh_terms"], allow_pickle=False)
     assert z["ids"].astype(str).tolist() == fresh.id.tolist(), "the fresh rows differ from the earlier evaluation"
-    # exam: every prompt's 18 answers in groups of 1-4, the sizes of the hidden test
-    g, k, vg = np.random.default_rng(7), 0, np.zeros(len(vault), np.int64)
-    for _, idx in sorted(vault.groupby("cluster").indices.items()):
-        idx = g.permutation(idx)
-        while len(idx):
-            n = int(g.choice([1, 2, 3, 4], p=[0.30, 0.30, 0.25, 0.15]))
-            vg[idx[:n]] = k
-            idx, k = idx[n:], k + 1
+    vg = test_groups(vault.cluster.to_numpy(), 7)
     small = tr[tr.prompt_id.isin(sorted(tr.prompt_id.unique())[:8])]
     evals = {"fresh": (enc(fresh.text), z["groups"], fresh.model.map(ix).to_numpy(), fresh.id.astype(str).to_numpy()),
              "exam": (enc(vault.text), vg, vault.model.map(ix).to_numpy(), vault.id.astype(str).to_numpy()),
              "train8": (enc(small.text), np.unique(small.prompt_id, return_inverse=True)[1], small.model.map(ix).to_numpy(), small.id.to_numpy())}
+    if A.get("folds") and os.path.isfile(A["folds"]):       # cut down to the fold this reader never saw once it is known
+        evals["official"] = (enc(tr.text), test_groups(tr.prompt_id.to_numpy(), 11), tr.model.map(ix).to_numpy(), tr.id.to_numpy())
     if A.get("pairs") and os.path.isfile(A["pairs"]):       # exp114: the same passage alone, with a mate of its own author, with another author's
         global PAIRS
         PAIRS = pd.read_csv(A["pairs"], dtype={"id": str})
@@ -92,8 +128,9 @@ def load_data(labels, tok, max_len):
     pool = pool[~pool.text.map(norm).isin(held)].reset_index(drop=True)
     key, single = prompt_keys(pool, A["regroup"], log)
     n_old = len(pool)
-    if A.get("extra_pool") and os.path.isfile(A["extra_pool"]):     # exp129: sets the pool lacks; "C:" keys complete the pool's own panels
-        more = pd.read_parquet(A["extra_pool"])
+    # exp129: sets the pool lacks ("C:" keys complete the pool's own panels); exp133: kirderf's passages on prompts outside the evaluation
+    for path in [A[k] for k in ("extra_pool", "more_rows") if A.get(k) and os.path.isfile(A[k])]:
+        more = pd.read_parquet(path)
         more = more[(more.fidelity >= A["extra_min"]) & more.model.isin(labels) & more.text.str.split().str.len().between(30, 300)]
         more = more[~more.text.map(norm).isin(held | set(pool.text.map(norm)))].reset_index(drop=True)
         log(f"extra passages {len(more)} of {more.prompt_key.nunique()} prompts ({np.isin(more.prompt_key, key).mean():.2f} joined to a prompt of the pool):",
@@ -113,16 +150,33 @@ def load_data(labels, tok, max_len):
     f = np.array([fid.get(k, 1.0) for k in zip(pool.source_dataset, pool.model)])
     if "fidelity" in pool:
         f = np.where(pool.fidelity.notna(), pool.fidelity, f)
-    w = w * np.clip(f, *A["fidelity_clip"])
+    f = np.clip(f, *A["fidelity_clip"])
+    style = official_style(pool.text, y)
+    worth = f * (likeness(style, y, A["style_power"], *A["style_clip"]) if style is not None else 1.0)
     # sources published after the readers' own pool are read in every pass, the older ones in a part of the passes
     new = pool.source_dataset.str.startswith(tuple(A["new_sources"])).to_numpy() | (pool.fidelity.notna().to_numpy() if "fidelity" in pool else False)
-    keep = np.where(new, 1.0, A["old_keep"])
+    # a prompt's chance in a pass is its passages' mean worth (at most 1); what the chance cannot express goes into the loss
+    want = np.where(new, 1.0, A["old_keep"]) * worth
+    keep = np.clip(pd.Series(want).groupby(key).transform("mean").to_numpy(), A.get("least_chance", 0.05), 1.0) if style is not None else np.where(new, 1.0, A["old_keep"])
+    w = w * np.clip(want / keep, 0.25, 4.0)
     toks = enc(pool.text)
     log(f"pool {n0} -> {len(pool)} passages, {len(np.unique(key))} groups, {int(single.sum())} without a prompt; {int(new.sum())} from newer "
         f"sources, {keep.sum():.0f} per pass; mean tokens "
         f"{np.mean([len(t) for t in toks]):.0f}; classes {dict(zip(labels, n_c.tolist()))}")
-    off = dict(toks=enc(tr.text), y=tr.model.map(ix).to_numpy(), key=("T:" + tr.prompt_id.astype(str)).to_numpy())
-    return evals, dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key)), off
+    off = dict(toks=enc(tr.text), y=tr.model.map(ix).to_numpy(), key=("T:" + tr.prompt_id.astype(str)).to_numpy(), prompt=tr.prompt_id.astype(str).to_numpy())
+    data = dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key))
+    if style is not None and A.get("close_passages"):       # the late stage: prompts by how official their passages look
+        v = pd.Series(f * likeness(style, y, A["close_power"], 0.02, 20.0)).groupby(key).transform("mean").to_numpy()
+        lo, hi = 0.0, 1e3
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if np.minimum(mid * v, 1.0).sum() < A["close_passages"] else (lo, mid)
+        chance = np.minimum(hi * v, 1.0)
+        cw = np.clip((n_c.mean() / np.maximum(n_c, 1)) ** A["class_power"], 0.5, 3.0)[y] * f
+        data["close"] = dict(data, keep=chance, w=cw.astype(np.float32))
+        log(f"close stage: {chance.sum():.0f} passages per pass; mean style {np.average(style, weights=chance):.2f} against {np.average(style, weights=keep):.2f} in stage 1; by source",
+            pd.Series(chance).groupby(pool.source_dataset.to_numpy()).sum().sort_values(ascending=False).head(8).round().astype(int).to_dict())
+    return evals, data, off
 
 
 def groups_of(key, offset=0):
@@ -133,6 +187,9 @@ def groups_of(key, offset=0):
 
 
 # ----------------------------------------------------------------------------------------------------------- evaluation
+LAST = {}
+
+
 def evaluate(tag, train, sets, save=True):
     res, dump = {}, {}
     for name in [s for s in sets if s in EVALS]:
@@ -146,6 +203,8 @@ def evaluate(tag, train, sets, save=True):
         ba = lambda s: float(np.mean([(s[y == c].argmax(1) == c).mean() for c in cls]))
         nll = lambda s: float(-s[np.arange(len(y)), y].mean())
         res[name] = dict(plain=ba(plain), twin=ba(twin), nll=nll(plain), nll_twin=nll(twin), rows=len(y), seconds=round(time.time() - t, 1))
+        LAST[name] = plain
+        dump.update({f"{name}__{k}": v for k, v in getattr(M.predict, "extra", {}).items()})
         dump.update({f"{name}__plain": plain.astype(np.float32), f"{name}__cent": cent.astype(np.float32), f"{name}__multi": multi,
                      f"{name}__ids": ids.astype("U"), f"{name}__y": y, f"{name}__groups": groups})
         assert np.isfinite(plain).all()
@@ -281,10 +340,28 @@ ahead.join()
 MESH, ARCH = C.devices_mesh(), M.Arch(A["base"], CFG["layers"])
 BESSEL, SCALE = bool(CFG.get("bessel_center")), CFG["alpha"] / CFG["r"]
 PACK = M.Packer(CFG, A["rows"], A["length"], A["slots"])
-_all = ["train8", "fresh", "exam", "pairs", "stack"]
-SETS = dict(dict(init=_all, mid=["fresh", "exam"], stage1=_all[:4], final=_all, soup=_all), **A.get("sets", {}))
+_all = ["train8", "fresh", "exam", "pairs", "stack", "official"]
+SETS = dict(dict(init=_all, mid=["fresh", "exam"], stage1=_all[:4] + ["official"], close=["fresh", "official"], final=_all, all=_all[:5], soup=_all[:5]), **A.get("sets", {}))
 HP = dict(dropout=A["dropout"], smoothing=A["smoothing"], center_w=0.5, wd=A["wd"], clip=1.0)
 dtype = jax.numpy.float32 if A.get("cpu_test") else C.bf16
+
+
+def unseen_fold(plain, y, prompt):
+    """The prompts of the official fold that the published reader never saw: it reads the others from memory."""
+    hit = plain.argmax(1) == y
+    logp = pd.Series(plain[np.arange(len(y)), y]).groupby(prompt).mean().sort_values()
+    best = max(((hit[~np.isin(prompt, f)].mean() - hit[np.isin(prompt, f)].mean(), name, k, f) for name, parts in json.load(open(A["folds"])).items() for k, f in enumerate(parts)), key=lambda z: z[0])
+    gap, name, k, f = best
+    low = set(logp.index[: len(f)])
+    log(f"official fold: {name}[{k}] reads {hit[np.isin(prompt, f)].mean():.4f} against {hit[~np.isin(prompt, f)].mean():.4f} of the rest; {len(low & set(f))} of its {len(f)} prompts are among the {len(f)} it is least sure of")
+    report["official_fold"] = dict(rule=name, fold=k, gap=gap, among_lowest=len(low & set(f)), prompts=sorted(f))
+    return set(f) if gap >= A.get("fold_gap", 0.10) else None
+
+
+def part(d, rows):
+    return {k: [v[i] for i in rows] if isinstance(v, list) else v[rows] for k, v in d.items()}
+
+
 with jax.set_mesh(MESH):
     t = time.time()
     BASE = M.load_base(shards, ARCH, MESH, dtype)
@@ -293,27 +370,41 @@ with jax.set_mesh(MESH):
     STEP, EVAL = M.make_steps(ARCH, MESH, SCALE, CFG["block_scale"], BESSEL, HP, dtype)
     t = time.time()
     first = evaluate("init", TRAIN, SETS["init"])
-    eval_s = time.time() - t                                # two more of these follow (after each stage)
+    size = lambda tag: sum(len(EVALS[n][0]) for n in SETS[tag] if n in EVALS)
+    per_row = (time.time() - t) / max(1, size("init"))
     need = A.get("init_fresh_min")
     if need and first["fresh"]["twin" if HYBRID else "plain"] < need:
         log(f"STOP: the published reader reads {first['fresh']['twin' if HYBRID else 'plain']:.4f} here, at least {need} expected")
         sys.exit(3)
+    LEARN, HELD = OFFICIAL, None                             # the official passages of the training
+    if "official" in EVALS:
+        toks_, groups_, y_, ids_ = EVALS["official"]
+        HELD = unseen_fold(LAST["official"], y_, OFFICIAL["prompt"])
+        if HELD:
+            inside = np.isin(OFFICIAL["prompt"], sorted(HELD))
+            pick = np.flatnonzero(inside)
+            EVALS["official"] = ([toks_[i] for i in pick], groups_[pick], y_[pick], ids_[pick])
+            LEARN = part(OFFICIAL, np.flatnonzero(~inside))
+            ho = LAST["official"][pick]
+            log(f"held out: {len(pick)} official passages; the published reader reads {np.mean([(ho[y_[pick] == c].argmax(1) == c).mean() for c in sorted(set(y_[pick]))]):.4f} of them (balanced), "
+                f"NLL {-ho[np.arange(len(pick)), y_[pick]].mean():.4f}")
+        else:
+            log("no fold stands out: nothing is held out")
+            EVALS.pop("official")
     soup = float(A.get("soup", 0.0))                        # the share of the new weights in their average with the published ones
     PUBLISHED = jax.device_get(TRAIN) if soup else None
     state, key = C.init_state(TRAIN), jax.random.PRNGKey(A.get("seed", 0))
     del TRAIN
-    n_pool, n_off = float(POOL["keep"].sum()), len(OFFICIAL["toks"])
     mean_tok = float(np.mean([len(t) for t in POOL["toks"]])) + PACK.over + PACK.head / 2.4
-    per_pass = (n_pool + A["official_copies"] * n_off) * mean_tok / (PACK.B * PACK.L * 0.93)
-    # stage 2: the official passages, stage2_passes times
-    off2 = dict(OFFICIAL, w=np.ones(n_off, np.float32))
-    steps2 = int(A["stage2_passes"] * n_off * mean_tok / (PACK.B * PACK.L * 0.93))
+    steps_of = lambda passages: passages * mean_tok / (PACK.B * PACK.L * 0.93)
+    whole = lambda d: dict(d, w=np.ones(len(d["toks"]), np.float32))
+    CLOSE = POOL.pop("close", None)
     try:
         # speed: a few real steps, then the cosine is fitted to the time that is left
         # (a batch that does not fit the chips' memory fails while it compiles: smaller batches are tried then)
         for rows in sorted({A["rows"], 4, 3, 2} & set(range(1, A["rows"] + 1)), reverse=True):
             PACK.B = rows
-            probe = batch_stream(POOL, 1, (OFFICIAL, A["official_copies"]))
+            probe = batch_stream(POOL, 1, (LEARN, A["official_copies"]))
             t = time.time()
             b, _ = next(probe)
             try:
@@ -325,7 +416,6 @@ with jax.set_mesh(MESH):
                     raise
                 log(f"{rows} rows of {PACK.L} tokens do not fit: {repr(e)[:300]}")
                 state = C.init_state(M.load_trainable(A["ckpt"], ARCH, MESH))
-        per_pass, steps2 = per_pass * A["rows"] / PACK.B, int(steps2 * A["rows"] / PACK.B)
         compile_s, t, n = time.time() - t, time.time(), 12
         for _ in range(n):
             b, _ = next(probe)
@@ -333,13 +423,21 @@ with jax.set_mesh(MESH):
             float(aux["loss"])
         sec = (time.time() - t) / n
         state = C.init_state(s_["p"])
-        del s_
-        last_s = (2.15 if soup else 1.05) * eval_s          # the evaluations after stage 2
-        reserve = 240 + 1.05 * eval_s + last_s + steps2 * sec * 1.1
-        fit = int((left() - reserve - 0.7 * eval_s * len(A["eval_at"])) / (sec * 1.03))
+        del s_, probe
+        per_pass = steps_of(float(POOL["keep"].sum()) + A["official_copies"] * len(LEARN["toks"]))
+        steps2 = int(steps_of(A["stage2_passes"] * len(LEARN["toks"])))
+        steps3 = int(steps_of(A["stage2_passes"] * len(OFFICIAL["toks"]))) if HELD else 0
+        close = int(steps_of(float(CLOSE["keep"].sum()))) if CLOSE else 0
+        read = lambda tag: 1.05 * per_row * size(tag)
+        # what has to happen after each stage, from the end backwards
+        after3 = 120 + (read("soup") + 40 if soup else 0)
+        after2 = after3 + (steps3 * sec * 1.1 + read("all") + 40 if steps3 else 0)
+        after_close = after2 + steps2 * sec * 1.1 + read("final") + 40
+        after1 = after_close + (close * sec * 1.1 + read("close") + 40 if close else 0) + 60
+        fit = int((left() - after1 - read("stage1") - 40 - (read("mid") + 40) * len(A["eval_at"])) / (sec * 1.03))
         n1 = int(min(A["max_passes"] * per_pass, fit))
-        log(f"compiled in {compile_s:.0f} s, {sec:.2f} s/step, {eval_s:.0f} s per evaluation; one pass = {per_pass:.0f} steps; stage 1: {n1} steps ({n1 / per_pass:.2f} passes), "
-            f"stage 2: {steps2} steps", memory())
+        log(f"compiled in {compile_s:.0f} s, {sec:.2f} s/step, {per_row * 1000:.0f} ms per judged passage; one pass = {per_pass:.0f} steps; stage 1: {n1} steps ({n1 / per_pass:.2f} passes), "
+            f"close: {close}, stage 2: {steps2}, with the held-out fold: {steps3} steps; {after1 / 60:.0f} min are kept for what follows stage 1", memory())
         marks = [int(n1 * q) for q in A["eval_at"]]
 
         def on_time(done, st):
@@ -348,16 +446,29 @@ with jax.set_mesh(MESH):
                 checkpoint("latest", st["e"])
 
         if n1 > 0:
-            state, d1, key = run_stage("stage1", state, STEP, batch_stream(POOL, 1 + int(np.ceil(A["max_passes"])), (OFFICIAL, A["official_copies"])),
-                                       n1, reserve, A["lr"], A["head_lr"], min(200, n1 // 10 + 1), 0.05, A["ema"], key, on_time)
+            state, d1, key = run_stage("stage1", state, STEP, batch_stream(POOL, 1 + int(np.ceil(A["max_passes"])), (LEARN, A["official_copies"])),
+                                       n1, after1 + read("stage1"), A["lr"], A["head_lr"], min(200, n1 // 10 + 1), 0.05, A["ema"], key, on_time)
             evaluate("stage1", state["e"], SETS["stage1"])
             checkpoint("stage1", state["e"])
+        again = lambda weights: C.init_state(jax.tree.map(lambda x: x + 0.0, weights))
+        if close > 0:
+            state, d1, key = run_stage("close", again(state["e"]), STEP, batch_stream(CLOSE, 2, (LEARN, A.get("close_official", 1))), close, after_close + read("close"),
+                                       A["close_lr"], A["close_head_lr"], max(1, close // 10), 0.1, 0.99, key)
+            evaluate("close", state["e"], SETS["close"])
+            checkpoint("close", state["e"])
+        before = jax.device_get(state["e"]) if HELD else None
         if steps2 > 0:
-            state = C.init_state(jax.tree.map(lambda x: x + 0.0, state["e"]))
-            state, d2, key = run_stage("stage2", state, STEP, batch_stream(off2, 1 + int(np.ceil(A["stage2_passes"]))), steps2, 120 + last_s, A["lr2"], A["head_lr2"],
-                                       max(1, steps2 // 10), 0.1, 0.98, key)
+            state, d2, key = run_stage("stage2", again(state["e"]), STEP, batch_stream(whole(LEARN), 1 + int(np.ceil(A["stage2_passes"]))), steps2, after2 + read("final"),
+                                       A["lr2"], A["head_lr2"], max(1, steps2 // 10), 0.1, 0.98, key)
             evaluate("final", state["e"], SETS["final"])
             checkpoint("final", state["e"])
+        if HELD and steps3 > 0:                              # the same last stage once more, now with the held-out fold
+            back = jax.tree.map(lambda x, like: jax.device_put(np.asarray(x), like.sharding), before, state["e"])
+            del state
+            state, d3, key = run_stage("all", again(back), STEP, batch_stream(whole(OFFICIAL), 1 + int(np.ceil(A["stage2_passes"]))), steps3, after3 + read("all"),
+                                       A["lr2"], A["head_lr2"], max(1, steps3 // 10), 0.1, 0.98, key)
+            evaluate("all", state["e"], SETS["all"])
+            checkpoint("all", state["e"])
         if soup:                                             # the published weights and the new ones, averaged tensor by tensor
             mixed = jax.tree.map(lambda a, b: jax.device_put(((1 - soup) * np.asarray(a) + soup * np.asarray(jax.device_get(b))).astype(a.dtype), b.sharding), PUBLISHED, state["e"])
             evaluate("soup", mixed, SETS["soup"])

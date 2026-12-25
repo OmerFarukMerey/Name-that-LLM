@@ -6,6 +6,10 @@ the session's own token) and runs its main.py. Should the download or that code 
 
     python kaggle/bicluster/build_tpu_launch.py code '<jobs>'              -> ntl-tpu-code/ (upload: kaggle datasets create / version)
     python kaggle/bicluster/build_tpu_launch.py launch <name> [--dry]      -> the launcher notebook, private
+    python kaggle/bicluster/build_tpu_launch.py upload dev|live "<note>"   -> a new version of ntl-tpu-code-dev / ntl-tpu-code
+
+A dry launcher reads ntl-tpu-code-dev: new code is rehearsed there on a CPU session before it goes live, because whatever is live
+when the queued TPU session starts will run.
 
 <jobs>: [["q38c", {"share": 1.0, ...}], ...] = tags of build_tpu_reader.BASES with settings that differ from ARGS; for a dry launcher
 (CPU session, tiny model, real data) main.py takes jobs_dry.json, the same jobs with the rehearsal's sizes.
@@ -23,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 CODE = HERE / "ntl-tpu-code"
 OWNER = "omerfarukmerey"
 FILES = ["tpu_cluster.py", "tpu_hybrid.py", "tpu_run.py", "pool_keys.py"]
+DATA = ["more_rows.parquet", "official_folds.json", "style.npz"]        # build_tpu_data.py
 DRY = dict(cpu_test=True, deadline_s=8500, rows=2, stage2_passes=0.1, max_passes=0.002, eval_at=[0.5], init_fresh_min=0, least_s=600)
 # every reader the launcher may be asked for: its checkpoint and its base are attached
 TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo"]
@@ -37,7 +42,7 @@ LAUNCH = r'''import json, os, re, shutil, subprocess, sys, time
 T0 = time.time()
 EMBEDDED, src = "/kaggle/temp/embedded", None
 # a batch session may not attach a dataset, but its own token may download one through the public API
-FETCH = "import os; os.environ['DISABLE_KAGGLE_CACHE'] = 'true'; import kagglehub; print('AT', kagglehub.dataset_download('__OWNER__/ntl-tpu-code', force_download=True))"
+FETCH = "import os; os.environ['DISABLE_KAGGLE_CACHE'] = 'true'; import kagglehub; print('AT', kagglehub.dataset_download('__OWNER__/__CODE__', force_download=True))"
 for k in range(6):
     r = subprocess.run([sys.executable, "-c", FETCH], capture_output=True, text=True)
     m = re.search(r"^AT (.+)$", r.stdout, re.M)
@@ -88,6 +93,8 @@ def build_code(jobs):
     (CODE / "jobs.json").write_text(json.dumps(rows({}), indent=1), encoding="utf-8")
     (CODE / "jobs_dry.json").write_text(json.dumps(rows(DRY), indent=1), encoding="utf-8")
     now = subprocess.run(["date", "-u", "+%Y-%m-%d %H:%M UTC"], capture_output=True, text=True).stdout.strip()
+    missing = [f for f in DATA if not (CODE / f).is_file()]
+    assert not missing, missing
     (CODE / "stamp.json").write_text(json.dumps(dict(built=now, jobs=[[t, o] for t, o in jobs])), encoding="utf-8")
     (CODE / "dataset-metadata.json").write_text(json.dumps(dict(title="ntl-tpu-code", id=f"{OWNER}/ntl-tpu-code", licenses=[dict(name="other")]), indent=1), encoding="utf-8")
     print("code:", sorted(p.name for p in CODE.iterdir()), (CODE / "stamp.json").read_text())
@@ -106,7 +113,7 @@ def build_launcher(name, dry):
         p.unlink()
     (HERE / name / "check").rmdir()
     cells = [{"cell_type": "markdown", "metadata": {}, "source": f"# {name}\n\nexp106 / exp132: trains authorship readers on a TPU v5e-8; the code is fetched at the start. Private."},
-             code(embed), code(LAUNCH.replace("__OWNER__", OWNER).replace("__DRY__", "1" if dry else "0"))]
+             code(embed), code(LAUNCH.replace("__OWNER__", OWNER).replace("__CODE__", "ntl-tpu-code-dev" if dry else "ntl-tpu-code").replace("__DRY__", "1" if dry else "0"))]
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                                        "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
     data, models = sources()
@@ -120,9 +127,28 @@ def build_launcher(name, dry):
     print("launcher", name, "dry" if dry else "TPU", len(data), "datasets", len(models), "models;", json.loads(files["stamp.json"]))
 
 
+def upload(where, note):
+    """A new version of the private code dataset; the folder is copied so that its metadata can name the target."""
+    import shutil
+    import tempfile
+
+    name = {"dev": "ntl-tpu-code-dev", "live": "ntl-tpu-code"}[where]
+    tools = HERE.parents[0] / "tools"
+    kgl = lambda *a: subprocess.run([sys.executable, "kgl.py", "datasets", *a], cwd=tools, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory() as t:
+        for f in CODE.iterdir():
+            shutil.copy(f, t)
+        (Path(t) / "dataset-metadata.json").write_text(json.dumps(dict(title=name, id=f"{OWNER}/{name}", licenses=[dict(name="other")])), encoding="utf-8")
+        there = "ready" in kgl("status", f"{OWNER}/{name}").stdout
+        r = kgl("version", "-p", t, "-m", note) if there else kgl("create", "-p", t)
+        print(where, name, "new version" if there else "created (private)", (r.stdout + r.stderr).strip().splitlines()[-1][:200])
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "code":
         build_code(json.loads(sys.argv[2]))
+    elif sys.argv[1] == "upload":
+        upload(sys.argv[2], sys.argv[3])
     else:
         (HERE / sys.argv[2] / "check").mkdir(parents=True, exist_ok=True)
         build_launcher(sys.argv[2], "--dry" in sys.argv)

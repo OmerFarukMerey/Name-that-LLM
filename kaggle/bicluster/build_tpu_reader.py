@@ -32,19 +32,25 @@ BASES = {
 # exp132: the public Qwen3.8-27B readers (single passages) go on with the other answers to the prompt in view (tpu_hybrid.py).
 # Their full-precision base is a public dataset. Evaluations read everything three times (alone, both orders), hence fewer of them.
 Q38 = dict(hybrid=True, rows=8, max_pass_len=448, dropout=0.1, lr=5e-5, head_lr=1e-4, lr2=2e-5, head_lr2=5e-5,
-           sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], final=["fresh", "exam", "stack", "pairs"], soup=["fresh", "exam", "stack"]))
+           sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "exam", "stack", "pairs"], soup=["fresh", "exam", "stack"]))
+# exp133: run6a_closest left one official fold out: an honest check on the competition's own passages (tpu_run.py, "folds")
+HELD = dict(folds="official_folds.json", sets=dict(init=["fresh", "exam", "official"], mid=["fresh", "official"], stage1=["fresh", "official"], close=["fresh", "official"],
+                                                   final=["fresh", "pairs", "official"], all=["fresh", "exam", "stack"], soup=["fresh", "exam", "stack"]))
 Q38_BASE = "keithtyser/ntl-base-qwen38-27b-bf16"
 BASES.update({
     "q38": ("nischaydnk/ntl-27b-adapters-pub", "e162_adapter", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.66, Q38),
     "q38a": ("tarunnn123/ntl-run6a-final", "adapter", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, Q38),
-    "q38c": ("tarunnn123/ntl-run6a-closest-fold0", "", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, Q38),
+    "q38c": ("tarunnn123/ntl-run6a-closest-fold0", "", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, {**Q38, **HELD}),
 })
 ADISAK, BARNEY = "adisak/name-that-llm-generated-passages-18-models", "markbarney/ntl-matched-passages-five-models-1k"
 # sources published after the readers' own pool (their v20 pool dates from the first days of December)
 NEW = ["adisak/", "kaanefekeles/", "markbarney/", "coiland1/", "ghazarosbarseghyan91/", "tongyuexiao/", "c0nn1e/", "tadeuhayashida/"]
 ARGS = dict(deadline_s=29900, exclude_sources=["kirderf/", "coltondowning/"], max_pass_len=384, class_power=1.0, fidelity_clip=[0.7, 1.3],
             new_sources=NEW, old_keep=0.3, rows=6, length=1408, slots=112, dropout=0.25, smoothing=0.05, wd=0.02, lr=3e-5, head_lr=1e-4,
-            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, extra_min=0.6, soup=0.5, seed=0)
+            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, extra_min=0.6, soup=0.5, seed=0,
+            # exp133 (all of it needs style_file; without one the trainer samples by source fidelity alone)
+            more_rows="more_rows.parquet", style_file="style.npz", style_power=1.0, style_clip=[0.25, 4.0], least_chance=0.05,
+            close_passages=30000, close_power=2.0, close_official=1, close_lr=2.5e-5, close_head_lr=1e-4)
 PINS = ["jax[tpu]==0.10.2", "libtpu==0.0.42.1", "numpy==2.4.6", "safetensors==0.7.0", "tokenizers==0.22.2", "pandas", "pyarrow"]
 
 # exp114's evaluation rows (a passage alone, with a mate of its own author, with another author's); optional

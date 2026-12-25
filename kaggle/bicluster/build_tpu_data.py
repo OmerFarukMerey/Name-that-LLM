@@ -1,0 +1,125 @@
+"""Extra inputs of the TPU trainer that travel with its code (private dataset ntl-tpu-code, see build_tpu_launch.py).
+
+    PYTHONPATH=src:kaggle/bicluster:experiments python kaggle/bicluster/build_tpu_data.py <scratch dir> [rows] [folds] [style]
+
+more_rows.parquet     kirderf's generations through Kaggle's model proxy on prompts outside the evaluation. The trainer leaves
+                      this author's sources out of the pool because 623 of his prompts are the `fresh` evaluation set; everything
+                      on other prompts can be learned from (CC0; both sources are public datasets).
+official_folds.json   plausible definitions of "5 prompt-grouped folds" of the official passages, to find the fold that
+                      tarunnn123's run6a_closest never saw (its card names fold 0 but not the rule).
+style.npz             exp133: for every passage the trainer may draw, the log-odds that its style (topic words masked) is official
+                      rather than the pool's; three fits against different pool samples, averaged. Key: 8-byte blake2b of the text.
+"""
+import hashlib
+import json
+import random
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.model_selection import GroupKFold, KFold, StratifiedGroupKFold
+
+OUT = Path(__file__).resolve().parent / "ntl-tpu-code"
+norm = lambda s: re.sub(r"\W+", " ", str(s).lower()).strip()
+
+
+def more_rows(S):
+    fresh = pd.read_csv(S + "/fe_s3/fresh_truth.csv", dtype={"id": str})
+    judged = set(fresh.prompt_id)
+    g = pd.read_csv(S + "/dl/kgen/ntl_kgen_all.csv", low_memory=False).dropna(subset=["text"])
+    g["n"] = g.text.map(norm)
+    a = g[(g.passed_filter == True) & (g.finish.fillna("stop") == "stop") & ~g.prompt_id.isin(judged)]  # noqa: E712
+    a = a.assign(source_dataset="kirderf/ntl-proxy-gens", prompt_key="K:" + a.prompt_id.astype(str))
+    p = pd.read_parquet(S + "/dl/oporstone/clean_pool_v1.parquet", columns=["text", "model", "source_dataset"])
+    b = p[p.source_dataset == "kirderf/ntl-stage1-proxy"].copy()
+    b["n"] = b.text.map(norm)
+    q = pd.concat([pd.read_parquet(S + "/dl/kproxy/" + f) for f in ("stage1_proxy.parquet", "stage1_proxy_fill.parquet")])
+    ids = dict(zip(q.text.map(norm), q.prompt_id.astype(str)))
+    ids.update(zip(g.n, g.prompt_id.astype(str)))
+    b["prompt_id"] = b.n.map(ids)
+    print("stage-1 proxy rows of the pool with a prompt id:", round(float(b.prompt_id.notna().mean()), 3))
+    b = b[b.prompt_id.notna() & ~b.prompt_id.isin(judged)]
+    b["prompt_key"] = "K:" + b.prompt_id
+    m = pd.concat([a[["text", "model", "source_dataset", "prompt_key", "n"]], b[["text", "model", "source_dataset", "prompt_key", "n"]]]).drop_duplicates("n")
+    m = m[m.text.str.split().str.len().between(36, 280)].reset_index(drop=True)
+    # nothing on the subject of an evaluation prompt, whatever its id: the prompt's passages together against each judged passage
+    texts = {"fresh": g[g.prompt_id.isin(judged)].drop_duplicates("n").text.tolist(), "exam": pd.read_parquet(S + "/dl/vault/validation_vault_2700.parquet").text.tolist(),
+             "stack": pd.read_parquet(S + "/extraout/stack_rows.parquet").text.tolist()}
+    v = TfidfVectorizer(stop_words="english", sublinear_tf=True, min_df=2, max_df=0.05, dtype=np.float32).fit(pd.concat([m.text, pd.Series(sum(texts.values(), []))]))
+    X = v.transform(m.text)
+    worst = {}
+    for k, t in texts.items():
+        s = np.asarray((X @ v.transform(t).T.tocsr()).max(1).todense()).ravel()
+        worst[k] = pd.Series(s).groupby(m.prompt_key).transform("max").to_numpy()
+    near = np.max(list(worst.values()), 0)
+    print("prompts:", m.prompt_key.nunique(), "| closest judged passage above 0.35:", {k: int(pd.Series(w > 0.35).groupby(m.prompt_key).first().sum()) for k, w in worst.items()})
+    m = m[near <= 0.35].reset_index(drop=True)
+    chk = pd.read_csv(S + "/dl/oporstone/clean_pool_label_check.csv")
+    fid = {(s, l): (x + 0.02) / (y + 0.02) for s, l, x, y in zip(chk.source_dataset, chk.model, chk["mean"], chk["usual"])}
+    m["fidelity"] = [fid.get(k, 1.0) for k in zip(m.source_dataset, m.model)]
+    print(len(m), "passages of", m.prompt_key.nunique(), "prompts;", m.groupby(["source_dataset", "model"]).agg(n=("text", "size"), fidelity=("fidelity", "first")).round(2).unstack(0).to_string())
+    m[["text", "model", "source_dataset", "prompt_key", "fidelity"]].to_parquet(OUT / "more_rows.parquet", index=False)
+
+
+def folds():
+    t = pd.read_csv(Path(__file__).resolve().parents[2] / "data/raw/train.csv", dtype={"id": str})
+    g = t.prompt_id.to_numpy()
+    c = {}
+
+    def add(name, parts):
+        parts = [sorted(set(map(str, f))) for f in parts]
+        assert sum(map(len, parts)) == 150, name
+        c[name] = parts
+
+    add("GroupKFold", [g[v] for _, v in GroupKFold(5).split(t, groups=g)])
+    add("StratifiedGroupKFold", [g[v] for _, v in StratifiedGroupKFold(5).split(t, t.model, g)])
+    orders = {"sorted": np.array(sorted(set(g))), "file": np.array(list(dict.fromkeys(g)))}
+    for n, u in orders.items():
+        add(f"split_{n}", np.array_split(u, 5))
+        add(f"mod_{n}", [u[i::5] for i in range(5)])
+    for s in (0, 42, 1, 7, 13, 123, 2024, 2025, 2026, 3407):
+        add(f"GroupKFold_{s}", [g[v] for _, v in GroupKFold(5, shuffle=True, random_state=s).split(t, groups=g)])
+        add(f"StratifiedGroupKFold_{s}", [g[v] for _, v in StratifiedGroupKFold(5, shuffle=True, random_state=s).split(t, t.model, g)])
+        for n, u in orders.items():
+            add(f"KFold_{n}_{s}", [u[v] for _, v in KFold(5, shuffle=True, random_state=s).split(u)])
+            q = list(u)
+            random.Random(s).shuffle(q)
+            for m, r in (("rng", np.random.default_rng(s).permutation(u)), ("rs", np.random.RandomState(s).permutation(u)), ("py", np.array(q))):
+                add(f"{m}_{n}_{s}_split", np.array_split(r, 5))
+                add(f"{m}_{n}_{s}_mod", [r[i::5] for i in range(5)])
+    (OUT / "official_folds.json").write_text(json.dumps(c), encoding="utf-8")
+    print(len(c), "fold definitions")
+
+
+def style(S):
+    import exp133_official_style as X
+
+    tr = pd.read_csv(Path(__file__).resolve().parents[2] / "data/raw/train.csv", dtype={"id": str})
+    p = pd.concat([pd.read_parquet(S + "/dl/oporstone/clean_pool_v1.parquet", columns=["text", "model"]), pd.read_parquet(S + "/extraout/extra_pool.parquet", columns=["text", "model"]),
+                   pd.read_parquet(OUT / "more_rows.parquet", columns=["text", "model"])]).drop_duplicates("text")
+    p = p[p.text.str.split().str.len().between(30, 300)].reset_index(drop=True)
+    tr, p = X.prepare(tr), X.prepare(p)
+    print("passages", len(p), flush=True)
+    d = [X.Domain().fit(tr, p, seed)(p) for seed in range(3)]
+    print("agreement of the fits", np.corrcoef(d).round(3).tolist(), flush=True)
+    s = np.mean(d, 0)
+    h = np.array([int.from_bytes(hashlib.blake2b(t.encode(), digest_size=8).digest(), "little") for t in p.text], np.uint64)
+    o = np.argsort(h)
+    assert len(np.unique(h)) == len(h)
+    np.savez_compressed(OUT / "style.npz", h=h[o], s=s[o].astype(np.float16))
+    q = pd.Series(s).groupby(p.model)
+    print(pd.DataFrame(dict(n=q.size(), mean=q.mean(), sd=q.std())).round(2).to_string())
+
+
+if __name__ == "__main__":
+    OUT.mkdir(exist_ok=True)
+    what = sys.argv[2:] or ["rows", "folds", "style"]
+    if "rows" in what:
+        more_rows(sys.argv[1])
+    if "folds" in what:
+        folds()
+    if "style" in what:
+        style(sys.argv[1])

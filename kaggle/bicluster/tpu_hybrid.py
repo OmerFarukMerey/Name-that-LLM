@@ -347,14 +347,21 @@ def predict(eval_step, train, base, packer, toks, groups, max_k=6):
             b, which = packer.build(rows, toks)
             yield which, np.asarray(eval_step(train, base, b)[0])[: len(which)], b["size"][: len(which)]
 
+    # the single readings as well: how many of the group a passage had before it decides what a reading saw
+    ahead = np.zeros(len(toks), np.int8)
+    for c in clusters:
+        ahead[c] = np.arange(len(c))
+    single = {1: np.zeros((len(toks), 18), np.float32), -1: np.zeros((len(toks), 18), np.float32)}
     for order in (1, -1):
         for which, lp, size in read([c[::order] for c in clusters if order == 1 or len(c) > 1]):
             total[which] += lp
             n[which] += 1
+            single[order][which] = lp
             multi[which] |= size >= 2
     for which, lp, _ in read([[i] for i in range(len(toks))]):
         alone[which] = lp
     assert (n >= 1).all()
+    predict.extra = dict(fwd=single[1], bwd=single[-1], ahead=ahead)
     return C_lsm(total / n[:, None]), alone, multi
 
 

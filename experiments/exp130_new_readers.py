@@ -101,7 +101,7 @@ def main():
     n0, lab = int(rows["official"]), rows["labels"].astype(str).tolist()
     assert lab == r.labels and (rows["y"][n0:] == r.y).all()
     new = {}
-    for name, path in (("run6a_closest", "r27/run6a_closest.npz"), ("run6a", "r27/run6a.npz")):
+    for name, path in ((k, f"r27/{k}.npz") for k in ("run6a_soup", "run6a_closest", "run6a", "e152")):
         try:
             z = np.load(f"{dn}/{path}")
         except FileNotFoundError:
@@ -116,21 +116,22 @@ def main():
         new["pair_mean"] = F.lsm(sum(z[k][n0:][:, at].astype(np.float64) for k in folds) / len(folds))
     except FileNotFoundError:
         pass
-    if "run6a" in new and "run6a_closest" in new:
-        new["run6a_both"] = F.lsm((new["run6a"] + new["run6a_closest"]) / 2)
+    for a, b in (("run6a_soup", "e152"), ("run6a_soup", "pair_mean")):
+        if a in new and b in new:
+            new[a + "+" + b] = F.lsm((new[a] + new[b]) / 2)
     print("submissions' mix:", J.line(fixed))
-    print("\nalone"), print(f"  {'r27 (in use)':14s}", J.line(r.lp["r27"]))
+    print("\nalone"), print(f"  {'r27 (in use)':22s}", J.line(r.lp["r27"]))
     for k, v in new.items():
-        print(f"  {k:14s}", J.line(v))
+        print(f"  {k:22s}", J.line(v))
     print("\njoined to the fixed mix with weight w of the whole (the rest scaled by 1 - w)")
     for k, v in new.items():
         for w in (0.05, 0.10, 0.15, 0.20, 0.30):
-            print(f"  {k:14s} w {w:.2f}", J.line((1 - w) * fixed + w * v, fixed))
+            print(f"  {k:22s} w {w:.2f}", J.line((1 - w) * fixed + w * v, fixed))
     p = np.exp(F.lsm(fixed / 1.15)).max(1)
     open_ = p < 0.8
     print(f"\nread only where the mix so far is below 0.8 ({open_.mean():.3f} of the passages), w 0.15")
     for k, v in new.items():
-        print(f"  {k:14s}", J.line(np.where(open_[:, None], 0.85 * fixed + 0.15 * v, fixed), fixed))
+        print(f"  {k:22s}", J.line(np.where(open_[:, None], 0.85 * fixed + 0.15 * v, fixed), fixed))
     print("\nlearned weights (cross-fitted; three repeats, first shown), inside the 12 classes")
     ref = None
     for extra in [None] + list(new):

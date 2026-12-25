@@ -2,8 +2,10 @@
 
 exp128 showed what the learned mix values most: not one more reader of the same team but the Qwen3.8-27B reader of another one.
 Two sources, both Apache-2.0:
-  run6a_closest / run6a   tarunnn123 (team at 0.778): LoRA r16 on Qwen3.8-27B, 0.711 on their held-out fold / trained on all
-                          official passages. Same base and same pooling as the e162 reader in use (r27_multi.py loads it once).
+  run6a_closest / _soup   tarunnn123 (team at 0.778): LoRA r16 on Qwen3.8-27B, 0.711 on their held-out fold; the average of it and
+                          its sister trained on all official passages (the two adapters are 0.07-0.15 apart, so averaging works).
+                          Same base and same pooling as the e162 reader in use (r27_multi.py loads it once).
+  e152                    nischaydnk's other published run (unrelated to e162's weights: cosine 0), CC0-licensed sister of e162.
   pair                    generalsubhra: LoRA r64 on 28 layers of Qwen3-14B, reads a passage after another answer to the same
                           prompt; 0.695 out of fold with a partner, 0.655 without (pair_reader.py; three of the five folds).
 Every reader is first checked on 108 official passages.
@@ -21,7 +23,7 @@ from build_readereval import DOCKER, SEED, SOURCE  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 NAME = "ntl-newreaders"
-RUN = r'''import glob, json, os, subprocess, sys, time
+RUN = r'''import glob, json, os, shutil, subprocess, sys, time
 import numpy as np, pandas as pd
 T0 = time.time()
 say = lambda *a: print(f"[{time.time() - T0:6.0f}s]", *a, flush=True)
@@ -60,7 +62,15 @@ at = lambda owner, slug: next(p for p in (f"/kaggle/input/datasets/{owner}/{slug
 def run(cmd):
     say("$", " ".join(cmd)[:200])
     return subprocess.run([sys.executable, "-u", *cmd], env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false")).returncode
-adapters = [["run6a_closest", at("tarunnn123", "ntl-run6a-closest-fold0")], ["run6a", at("tarunnn123", "ntl-run6a-final")]]
+from safetensors.torch import load_file, save_file
+_a, _b = at("tarunnn123", "ntl-run6a-closest-fold0"), at("tarunnn123", "ntl-run6a-final") + "/adapter"
+_x, _y = load_file(_a + "/adapter_model.safetensors"), load_file(_b + "/adapter_model.safetensors")
+assert _x.keys() == _y.keys() and json.load(open(_a + "/adapter_config.json"))["labels"] == json.load(open(_b + "/adapter_config.json"))["labels"]
+os.makedirs("/kaggle/temp/run6a_soup", exist_ok=True)
+save_file({k: (_x[k].float() + _y[k].float()) / 2 for k in _x}, "/kaggle/temp/run6a_soup/adapter_model.safetensors")
+shutil.copy(_a + "/adapter_config.json", "/kaggle/temp/run6a_soup/adapter_config.json")
+del _x, _y
+adapters = [["run6a_soup", "/kaggle/temp/run6a_soup"], ["run6a_closest", _a], ["e152", at("nischaydnk", "ntl-27b-adapters-pub") + "/e152_adapter"]]
 wheels = os.path.dirname(os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/name-that-llm-artifacts/qwen38-offline-linux/*.whl", recursive=True))[0])))
 shards = [f"{at('nischaydnk', f'ntl-27b-nf4-shard{i}')}/model-{i:05d}-of-00004.safetensors" for i in range(1, 5)]
 code = run(["r27_multi.py", "--query", "/kaggle/temp/query.csv", "--adapters", json.dumps(adapters), "--out-dir", "/kaggle/working/r27", "--wheels-assets", wheels,
@@ -71,7 +81,6 @@ for name, _ in adapters:
         r = np.load(f"/kaggle/working/r27/{name}.npz")
         assert r["ids"].astype(str).tolist() == both.id.tolist()
         show(name, r["logits"], r["labels"].astype(str).tolist())
-import shutil
 shutil.rmtree("/kaggle/temp/r27", ignore_errors=True)
 pair = at("emilianoneosephiroth", "ntl-qwen3-14b-pair-adapters")
 base = os.path.dirname(next(p for p in sorted(glob.glob("/kaggle/input/**/config.json", recursive=True)) if "/14b-base/" in p))
@@ -138,7 +147,7 @@ for name, d in adapters:
     d = d + "/adapter" if os.path.isdir(d + "/adapter") else d
     c = json.load(open(d + "/adapter_config.json"))
     say(name, {k: c[k] for k in ("r", "lora_alpha", "task_type") if k in c}, "labels", c.get("labels", [])[:3])
-    fits(name, names(d + "/adapter_model.safetensors"), mods, lambda s: s.replace("base_model.model.model.", "model.", 1), c["r"])
+    fits(name, names(d + "/adapter_model.safetensors"), mods, lambda s: s.replace("base_model.model.model.layers.", "model.language_model.layers.", 1).replace("base_model.model.model.", "model.", 1), c["r"])
 say("DONE")
 '''
 
@@ -166,7 +175,7 @@ def main():
     (out / f"{NAME}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
     meta = {"id": f"omerfarukmerey/{NAME}", "title": NAME, "code_file": f"{NAME}.ipynb", "language": "python", "kernel_type": "notebook", "is_private": True,
             "enable_gpu": not dry, "enable_tpu": False, "enable_internet": False, "keywords": [],
-            "dataset_sources": ["kirderf/ntl-proxy-gens", "lightningv08/ntl-olmo2-native24-final-inference-assets", "tarunnn123/ntl-run6a-closest-fold0", "tarunnn123/ntl-run6a-final",
+            "dataset_sources": ["kirderf/ntl-proxy-gens", "lightningv08/ntl-olmo2-native24-final-inference-assets", "tarunnn123/ntl-run6a-closest-fold0", "tarunnn123/ntl-run6a-final", "nischaydnk/ntl-27b-adapters-pub",
                                 *[f"nischaydnk/ntl-27b-nf4-shard{i}" for i in range(1, 5)], "takasuh168/qwen38-27b-nf4-name-that-llm", "emilianoneosephiroth/ntl-qwen3-14b-pair-adapters"],
             "competition_sources": ["name-that-llm"], "kernel_sources": [SOURCE], "model_sources": ["qwen-lm/qwen-3/Transformers/14b-base/1"],
             "docker_image": DOCKER, **({} if dry else {"machine_shape": "NvidiaTeslaT4"})}

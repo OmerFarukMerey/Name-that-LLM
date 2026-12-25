@@ -473,8 +473,8 @@ def excluded(cluster, model, group, copies, classes=18):
 
 
 # ------------------------------------------------------------------------------------------------------------ training
-def make_steps(arch, mesh, scale, block_scale, bessel, hp, dtype=bf16):
-    """hp: dropout, smoothing, center_w, wd, clip, ema -> (train_step, eval_step), jitted."""
+def make_steps(arch, mesh, scale, block_scale, bessel, hp, dtype=bf16, forward=forward, heads_out=heads_out):
+    """hp: dropout, smoothing, center_w, wd, clip, ema -> (train_step, eval_step), jitted. (tpu_hybrid.py brings its own forward.)"""
 
     def loss_fn(train, base, batch, rng):
         Z = forward(base, train, batch, arch, scale, block_scale, dtype)

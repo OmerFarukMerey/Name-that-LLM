@@ -138,9 +138,10 @@ def evaluate(tag, train, sets, save=True):
     for name in [s for s in sets if s in EVALS]:
         toks, groups, y, ids = EVALS[name]
         t = time.time()
-        plain, cent, multi = C.predict(EVAL, train, BASE, PACK, toks, groups)
+        plain, cent, multi = M.predict(EVAL, train, BASE, PACK, toks, groups)
         lsm = lambda v: v - np.logaddexp.reduce(v, 1, keepdims=True)
-        twin = lsm(plain + 0.15 * np.where(multi[:, None], cent, 0.0))
+        # the hybrid reader has no centred head: `cent` / `twin` are its readings of every passage on its own
+        twin = cent if HYBRID else lsm(plain + 0.15 * np.where(multi[:, None], cent, 0.0))
         cls = sorted(set(y.tolist()))
         ba = lambda s: float(np.mean([(s[y == c].argmax(1) == c).mean() for c in cls]))
         nll = lambda s: float(-s[np.arange(len(y)), y].mean())
@@ -165,7 +166,7 @@ def checkpoint(tag, train):
     meta["cfg"]["max_pass_len"] = A["max_pass_len"]
     meta["origin"] = dict(init=os.path.basename(A["ckpt"].rstrip("/")), pool=os.path.basename(A["pool"]), tag=tag, args={k: A[k] for k in ("lr", "head_lr", "official_copies", "stage2_passes")})
     t = time.time()
-    C.export(train, ARCH, meta, os.path.join(OUT, tag))
+    M.export(train, ARCH, meta, os.path.join(OUT, tag))
     log(f"checkpoint {tag} written in {time.time() - t:.0f} s")
 
 
@@ -257,10 +258,12 @@ def batch_stream(data, passes, copies_of=None):
 
 log("jax", jax.__version__, "devices", jax.devices(), memory())
 assert A.get("cpu_test") or (jax.default_backend() == "tpu" and jax.device_count() == 8), jax.devices()
-META = json.load(open(os.path.join(A["ckpt"], "meta.json")))
-CFG = META["cfg"]
-LABELS = META["labels"]
-assert LABELS == sorted(LABELS) and len(LABELS) == 18
+_conf = json.load(open(os.path.join(A["base"], "config.json")))
+HYBRID = (_conf.get("text_config") or _conf)["model_type"].startswith("qwen3_5")
+if HYBRID:                      # the Qwen3.8-27B reader: another decoder, causal, one head on every passage's last token
+    import tpu_hybrid as M
+else:
+    M = C
 shards = C.Shards(A["base"])
 ahead = threading.Thread(target=shards.read_ahead, daemon=True)
 ahead.start()
@@ -269,25 +272,31 @@ from tokenizers import Tokenizer  # noqa: E402
 tokenizer = Tokenizer.from_file(os.path.join(A["base"], "tokenizer.json"))
 tokenizer.no_padding()
 tokenizer.no_truncation()
+META = M.make_meta(A["ckpt"], tokenizer.token_to_id("<|im_start|>"), A["max_pass_len"]) if HYBRID else json.load(open(os.path.join(A["ckpt"], "meta.json")))
+CFG = META["cfg"]
+LABELS = META["labels"]
+assert LABELS == sorted(LABELS) and len(LABELS) == 18
 EVALS, POOL, OFFICIAL = load_data(LABELS, tokenizer, A["max_pass_len"])
 ahead.join()
-MESH, ARCH = C.devices_mesh(), C.Arch(A["base"], CFG["layers"])
+MESH, ARCH = C.devices_mesh(), M.Arch(A["base"], CFG["layers"])
 BESSEL, SCALE = bool(CFG.get("bessel_center")), CFG["alpha"] / CFG["r"]
-PACK = C.Packer(CFG, A["rows"], A["length"], A["slots"])
+PACK = M.Packer(CFG, A["rows"], A["length"], A["slots"])
+_all = ["train8", "fresh", "exam", "pairs", "stack"]
+SETS = dict(dict(init=_all, mid=["fresh", "exam"], stage1=_all[:4], final=_all, soup=_all), **A.get("sets", {}))
 HP = dict(dropout=A["dropout"], smoothing=A["smoothing"], center_w=0.5, wd=A["wd"], clip=1.0)
 dtype = jax.numpy.float32 if A.get("cpu_test") else C.bf16
 with jax.set_mesh(MESH):
     t = time.time()
-    BASE = C.load_base(shards, ARCH, MESH, dtype)
-    TRAIN = C.load_trainable(A["ckpt"], ARCH, MESH)
+    BASE = M.load_base(shards, ARCH, MESH, dtype)
+    TRAIN = M.load_trainable(A["ckpt"], ARCH, MESH)
     log(f"loaded {ARCH.NL} layers on {jax.device_count()} devices in {time.time() - t:.0f} s", memory())
-    STEP, EVAL = C.make_steps(ARCH, MESH, SCALE, CFG["block_scale"], BESSEL, HP, dtype)
+    STEP, EVAL = M.make_steps(ARCH, MESH, SCALE, CFG["block_scale"], BESSEL, HP, dtype)
     t = time.time()
-    first = evaluate("init", TRAIN, ("train8", "fresh", "exam", "pairs", "stack"))
+    first = evaluate("init", TRAIN, SETS["init"])
     eval_s = time.time() - t                                # two more of these follow (after each stage)
     need = A.get("init_fresh_min")
-    if need and first["fresh"]["plain"] < need:
-        log(f"STOP: the published reader reads {first['fresh']['plain']:.4f} here, at least {need} expected")
+    if need and first["fresh"]["twin" if HYBRID else "plain"] < need:
+        log(f"STOP: the published reader reads {first['fresh']['twin' if HYBRID else 'plain']:.4f} here, at least {need} expected")
         sys.exit(3)
     soup = float(A.get("soup", 0.0))                        # the share of the new weights in their average with the published ones
     PUBLISHED = jax.device_get(TRAIN) if soup else None
@@ -315,7 +324,7 @@ with jax.set_mesh(MESH):
                 if "RESOURCE_EXHAUSTED" not in repr(e) or rows <= 2:
                     raise
                 log(f"{rows} rows of {PACK.L} tokens do not fit: {repr(e)[:300]}")
-                state = C.init_state(C.load_trainable(A["ckpt"], ARCH, MESH))
+                state = C.init_state(M.load_trainable(A["ckpt"], ARCH, MESH))
         per_pass, steps2 = per_pass * A["rows"] / PACK.B, int(steps2 * A["rows"] / PACK.B)
         compile_s, t, n = time.time() - t, time.time(), 12
         for _ in range(n):
@@ -335,23 +344,23 @@ with jax.set_mesh(MESH):
 
         def on_time(done, st):
             if done in marks:
-                evaluate(f"s1_{done}", st["e"], ("fresh", "exam"), save=False)
+                evaluate(f"s1_{done}", st["e"], SETS["mid"], save=False)
                 checkpoint("latest", st["e"])
 
         if n1 > 0:
             state, d1, key = run_stage("stage1", state, STEP, batch_stream(POOL, 1 + int(np.ceil(A["max_passes"])), (OFFICIAL, A["official_copies"])),
                                        n1, reserve, A["lr"], A["head_lr"], min(200, n1 // 10 + 1), 0.05, A["ema"], key, on_time)
-            evaluate("stage1", state["e"], ("train8", "fresh", "exam", "pairs"))
+            evaluate("stage1", state["e"], SETS["stage1"])
             checkpoint("stage1", state["e"])
         if steps2 > 0:
             state = C.init_state(jax.tree.map(lambda x: x + 0.0, state["e"]))
             state, d2, key = run_stage("stage2", state, STEP, batch_stream(off2, 1 + int(np.ceil(A["stage2_passes"]))), steps2, 120 + last_s, A["lr2"], A["head_lr2"],
                                        max(1, steps2 // 10), 0.1, 0.98, key)
-            evaluate("final", state["e"], ("train8", "fresh", "exam", "pairs", "stack"))
+            evaluate("final", state["e"], SETS["final"])
             checkpoint("final", state["e"])
         if soup:                                             # the published weights and the new ones, averaged tensor by tensor
             mixed = jax.tree.map(lambda a, b: jax.device_put(((1 - soup) * np.asarray(a) + soup * np.asarray(jax.device_get(b))).astype(a.dtype), b.sharding), PUBLISHED, state["e"])
-            evaluate("soup", mixed, ("train8", "fresh", "exam", "pairs", "stack"))
+            evaluate("soup", mixed, SETS["soup"])
             checkpoint("soup", mixed)
         report["done"] = True
     except Exception:

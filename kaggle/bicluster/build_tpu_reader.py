@@ -29,6 +29,16 @@ BASES = {
     "olmo": ("stupidxie/ntl-v24-assets", "cluster_olmo32b_v22clean_448_final/cluster_olmo32b_v22clean_448_final",
              "esthermaria/olmo-3-1-32b-instruct/Transformers/32b-instruct-bf16/1", "/32b-instruct-bf16/", 0.60, {"max_pass_len": 448}),
 }
+# exp132: the public Qwen3.8-27B readers (single passages) go on with the other answers to the prompt in view (tpu_hybrid.py).
+# Their full-precision base is a public dataset. Evaluations read everything three times (alone, both orders), hence fewer of them.
+Q38 = dict(hybrid=True, rows=8, max_pass_len=448, dropout=0.1, lr=5e-5, head_lr=1e-4, lr2=2e-5, head_lr2=5e-5,
+           sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], final=["fresh", "exam", "stack", "pairs"], soup=["fresh", "exam", "stack"]))
+Q38_BASE = "keithtyser/ntl-base-qwen38-27b-bf16"
+BASES.update({
+    "q38": ("nischaydnk/ntl-27b-adapters-pub", "e162_adapter", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.66, Q38),
+    "q38a": ("tarunnn123/ntl-run6a-final", "adapter", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, Q38),
+    "q38c": ("tarunnn123/ntl-run6a-closest-fold0", "", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, Q38),
+})
 ADISAK, BARNEY = "adisak/name-that-llm-generated-passages-18-models", "markbarney/ntl-matched-passages-five-models-1k"
 # sources published after the readers' own pool (their v20 pool dates from the first days of December)
 NEW = ["adisak/", "kaanefekeles/", "markbarney/", "coiland1/", "ghazarosbarseghyan91/", "tongyuexiao/", "c0nn1e/", "tadeuhayashida/"]
@@ -59,10 +69,34 @@ shared = dict(pool=find("clean_pool_v1.parquet"), label_check=find("clean_pool_l
 runs = []
 for tag, dataset, ckpt, piece, own in JOBS:
     runs.append(dict(own, **shared, tag=tag, out="/kaggle/working/" + tag, base=os.path.dirname(find("config.json", piece)),
-                     ckpt=next(p for p in ("/kaggle/input/datasets/" + dataset + "/" + ckpt, "/kaggle/input/" + dataset.split("/")[1] + "/" + ckpt) if os.path.isdir(p))))
+                     ckpt=next(p.rstrip("/") for p in ("/kaggle/input/datasets/" + dataset + "/" + ckpt, "/kaggle/input/" + dataset.split("/")[1] + "/" + ckpt) if os.path.isdir(p))))
     os.makedirs(runs[-1]["out"], exist_ok=True)
     say({k: runs[-1][k] for k in ("tag", "base", "ckpt", "pool", "vault", "fresh_terms")})
-for args in [r for r in runs if r.get("cpu_test")]:      # rehearsal on a CPU session: the real data, tokenizer and environment, a tiny random model
+for args in [r for r in runs if r.get("cpu_test") and r.get("hybrid")]:      # the same for the hybrid decoder
+    import torch
+    from safetensors.torch import save_file
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextConfig, Qwen3_5TextModel
+    torch.manual_seed(0)
+    cfg = json.load(open(args["base"] + "/config.json")); cfg = cfg.get("text_config") or cfg
+    tiny = Qwen3_5TextModel(Qwen3_5TextConfig(vocab_size=cfg["vocab_size"], hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=8,
+        num_key_value_heads=4, head_dim=16, layer_types=["linear_attention"] * 3 + ["full_attention"], linear_num_key_heads=8, linear_num_value_heads=24,
+        linear_key_head_dim=8, linear_value_head_dim=8, linear_conv_kernel_dim=4, rope_parameters=dict(rope_type="default", rope_theta=1e7, partial_rotary_factor=0.25)))
+    folder, ck = "/kaggle/temp/tiny-" + args["tag"], "/kaggle/temp/ck-" + args["tag"]
+    os.makedirs(folder, exist_ok=True); os.makedirs(ck, exist_ok=True)
+    save_file({"model.language_model." + k: v.contiguous() for k, v in tiny.state_dict().items()}, folder + "/model.safetensors")
+    json.dump({"model_type": "qwen3_5", "text_config": json.loads(tiny.config.to_json_string(use_diff=False))}, open(folder + "/config.json", "w"))
+    shutil.copy(args["base"] + "/tokenizer.json", folder + "/tokenizer.json")
+    real = json.load(open(args["ckpt"] + "/adapter_config.json"))
+    say("published adapter:", {k: real.get(k) for k in ("r", "lora_alpha", "task_type", "labels")})
+    sd = {"base_model.model.score.weight": torch.randn(18, 64) * 0.1}
+    for n, m in tiny.named_modules():
+        if isinstance(m, torch.nn.Linear):
+            sd[f"base_model.model.model.language_model.{n}.lora_A.weight"], sd[f"base_model.model.model.language_model.{n}.lora_B.weight"] = torch.randn(4, m.in_features) * 0.05, torch.randn(m.out_features, 4) * 0.05
+    save_file(sd, ck + "/adapter_model.safetensors")
+    json.dump(dict({"r": 4, "lora_alpha": 8, "task_type": "SEQ_CLS"}, **({"labels": real["labels"]} if real.get("labels") else {})), open(ck + "/adapter_config.json", "w"))
+    args.update(base=folder, ckpt=ck)
+    os.environ.update(JAX_PLATFORMS="cpu", XLA_FLAGS="--xla_force_host_platform_device_count=8")
+for args in [r for r in runs if r.get("cpu_test") and not r.get("hybrid")]:      # rehearsal on a CPU session: the real data, tokenizer and environment, a tiny random model
     import torch
     from safetensors.torch import save_file
     from transformers import MistralConfig, MistralModel
@@ -133,6 +167,7 @@ def build(tag, suffix="", **over):
     cells = [{"cell_type": "markdown", "metadata": {}, "source": f"# {name}\n\nexp106: the Bi-Cluster readers {[BASES[t][1].split('/')[-1] for t in tags]} trained further on "
               "the newest public pool with independently drawn authors, on a TPU v5e-8. Private."},
              code("%%writefile tpu_cluster.py\n" + (HERE / "tpu_cluster.py").read_text(encoding="utf-8")),
+             *([code("%%writefile tpu_hybrid.py\n" + (HERE / "tpu_hybrid.py").read_text(encoding="utf-8"))] if any(BASES[t][5].get("hybrid") for t in tags) else []),
              code("%%writefile pool_keys.py\n" + (HERE / "pool_keys.py").read_text(encoding="utf-8")),
              code("%%writefile tpu_run.py\n" + (HERE / "tpu_run.py").read_text(encoding="utf-8")),
              code(FRESH.replace("__SEED__", str(SEED))), code(PAIRS), code(run)]
@@ -143,8 +178,8 @@ def build(tag, suffix="", **over):
     (out / f"{name}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
     meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python",
             "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": True, "enable_internet": True, "keywords": [],
-            "dataset_sources": sorted({BASES[t][0] for t in tags}) + ["oporstone/ntl-clean-pool-v1", ADISAK, BARNEY, "jamesweatherhead/name-that-llm-18-model-verified-corpus", "kirderf/ntl-proxy-gens"],
-            "kernel_sources": [SOURCE, "omerfarukmerey/ntl-pool-near", "omerfarukmerey/ntl-extra-prep"], "competition_sources": ["name-that-llm"], "model_sources": [BASES[t][2] for t in tags], "machine_shape": "TpuV5E8"}
+            "dataset_sources": sorted({BASES[t][0] for t in tags} | {BASES[t][2][8:] for t in tags if BASES[t][2].startswith("dataset:")}) + ["oporstone/ntl-clean-pool-v1", ADISAK, BARNEY, "jamesweatherhead/name-that-llm-18-model-verified-corpus", "kirderf/ntl-proxy-gens"],
+            "kernel_sources": [SOURCE, "omerfarukmerey/ntl-pool-near", "omerfarukmerey/ntl-extra-prep"], "competition_sources": ["name-that-llm"], "model_sources": [BASES[t][2] for t in tags if not BASES[t][2].startswith("dataset:")], "machine_shape": "TpuV5E8"}
     if over.get("cpu_test"):
         meta.update(enable_tpu=False)
         meta.pop("machine_shape")

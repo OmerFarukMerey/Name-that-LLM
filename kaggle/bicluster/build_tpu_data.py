@@ -7,8 +7,9 @@ more_rows.parquet     kirderf's generations through Kaggle's model proxy on prom
                       on other prompts can be learned from (CC0; both sources are public datasets). Plus exp136's new sets.
 official_folds.json   plausible definitions of "5 prompt-grouped folds" of the official passages, to find the fold that
                       tarunnn123's run6a_closest never saw (its card names fold 0 but not the rule).
-style.npz             exp133: for every passage the trainer may draw, the log-odds that its style (topic words masked) is official
-                      rather than the pool's; three fits against different pool samples, averaged. Key: 8-byte blake2b of the text.
+style.npz             exp133 / exp133c: for every passage the trainer may draw, the log-odds that its style (topic words masked) is
+                      official rather than the pool's (three fits, averaged) plus the log-ratio of the official to the pool's rate
+                      of its dash, quotes, semicolon, colon and length for its author. Key: 8-byte blake2b of the text.
 eval_refs.npz         exp135: the labelled topic twins of the judged passages (hashes of passages the trainer holds).
 """
 import hashlib
@@ -140,16 +141,24 @@ def refs(S, prompts=6, least=0.10):
 
 def style(S):
     import exp133_official_style as X
+    import exp133c_typography as T
 
     tr = pd.read_csv(Path(__file__).resolve().parents[2] / "data/raw/train.csv", dtype={"id": str})
     p = pd.concat([pd.read_parquet(S + "/dl/oporstone/clean_pool_v1.parquet", columns=["text", "model"]), pd.read_parquet(S + "/extraout/extra_pool.parquet", columns=["text", "model"]),
                    pd.read_parquet(OUT / "more_rows.parquet", columns=["text", "model"])]).drop_duplicates("text")
     p = p[p.text.str.split().str.len().between(30, 300)].reset_index(drop=True)
-    tr, p = X.prepare(tr), X.prepare(p)
+    # exp133c: the common style is read without dashes, curly quotes and semicolons, whose official rates depend on the author (no
+    # official Gemini passage has a dash, a fifth of the pool's do); these, colons and the length are matched author by author
+    kinds, kinds_off = T.kinds(p.text), T.kinds(tr.text)
+    typo = T.ratio(kinds, p.model.to_numpy(), kinds_off, tr.model.to_numpy())
+    a, b = X.prepare(tr.assign(text=tr.text.map(T.plain))), X.prepare(p.assign(text=p.text.map(T.plain)))
     print("passages", len(p), flush=True)
-    d = [X.Domain().fit(tr, p, seed)(p) for seed in range(3)]
+    d = [X.Domain().fit(a, b, seed)(b) for seed in range(3)]
     print("agreement of the fits", np.corrcoef(d).round(3).tolist(), flush=True)
-    s = np.mean(d, 0)
+    by = lambda v: v - pd.Series(v).groupby(p.model.to_numpy()).transform("mean").to_numpy()
+    s = by(np.mean(d, 0)) + by(typo)
+    g = p.model.str.startswith("gemini").to_numpy() & (kinds[:, 0] > 0)
+    print(f"Gemini passages with a dash: {g.sum()}, mean score {s[g].mean():.2f}; all others {s[~g].mean():.2f}")
     h = np.array([int.from_bytes(hashlib.blake2b(t.encode(), digest_size=8).digest(), "little") for t in p.text], np.uint64)
     o = np.argsort(h)
     assert len(np.unique(h)) == len(h)

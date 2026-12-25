@@ -710,7 +710,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, r27_from=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -772,7 +772,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         swap(cells, run, '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n',
              '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n'
              f'    MODELS.append(dict({extra!r}, reference=R27_REFERENCE, shards=R27_SHARDS, wheels_assets=R27_WHEEL_ASSETS, work="/kaggle/temp/r27/base",\n'
-             f'                       ckpt=os.path.dirname(sorted(glob.glob("/kaggle/input/**/{kernel}/{folder}/adapter_config.json", recursive=True))[0])))\n')
+             f'                       ckpt=os.path.dirname(sorted(__import__("glob").glob("/kaggle/input/**/{kernel}/{folder}/adapter_config.json", recursive=True))[0])))\n')
+    if r27_from:        # "<kernel>:<folder>": the retrained 27B adapter in the public stage that reads every passage alone (same format as e162)
+        kernel, folder = r27_from.split(":")
+        swap(cells, run, '"adapter_dir": R27_ADAPTER', f'"adapter_dir": os.path.dirname(sorted(__import__("glob").glob("/kaggle/input/**/{kernel}/{folder}/adapter_config.json", recursive=True))[0])')
     if "ll8v5" in drop:
         # the 16 GB Llama copy to /tmp only serves ll8v5 (186 s on a fast session, ~1,500 s on a slow one)
         setup = one(cells, "if not FAST_COMMIT:\n    import glob\n    import json\n    import os")
@@ -910,6 +913,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + ("; repeated labels of a family inside a prompt group are separated when it is cheap (Roman Tamrazov's step)" if cheap_distinct else "")
         + (f"; the {second_look:.0%} least certain GLM decisions are taken again with Kimi-K3's likelihoods" if second_look else "")
         + (f"; checkpoints trained further by us: {own}" if own else "")
+        + (f"; the 27B stage reads with our retrained adapter {r27_from}" if r27_from else "")
         + (f"; the Qwen3.8-27B reader retrained by us reads whole prompt groups: {q38}" if q38 else "")
         + ("; the base ensemble's weights fitted on fresh passages of all 18 classes" if stack else "")
         + (f"; labelled answers on the same subject vote with weight {twins['b']}" if twins else "")
@@ -933,10 +937,13 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
     if twins or looked_up:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"] + (["omerfarukmerey/ntl-twins-model"] if twins and twins.get("which") == "family" else [])
+    if r27_from:
+        m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + r27_from.split(":")[0]]
     if own:
         m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + (v["from"] if isinstance(v, dict) else v).split(":")[0] for v in own.values()})
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:
         m["model_sources"] = m["model_sources"] + [PHI4]
+    m["kernel_sources"] = list(dict.fromkeys(m["kernel_sources"]))              # several options may name one kernel
     d = HERE / name
     d.mkdir(exist_ok=True)
     (d / f"{name}.ipynb").write_text(json.dumps(out, indent=1, ensure_ascii=False), encoding="utf-8")

@@ -176,6 +176,69 @@ def test_training_learns_and_sequences_do_not_leak(tmp_path):
     _close(alone, np.stack([ref[i] for i in range(6)]))
 
 
+def test_labelled_twins_in_front(tmp_path):
+    """exp135: ~i is passage i with its author shown. The sequence, its judged positions and weights; predictions with labelled twins
+    against transformers' own model on the same tokens."""
+    model, base, ck, sd, order, toks, groups = _make(tmp_path)
+    mesh, arch = C.devices_mesh(), H.Arch(str(base))
+    names, unknown = list(range(60, 78)), 80
+    meta = H.make_meta(str(ck), SEP, names=names, unknown=unknown)
+    P, n_tok, y = H.Packer(meta["cfg"], 2, 256, 24), [len(t) for t in toks], np.arange(23) % 18
+    b, which = P.build([[[~3, ~7, 1, 2]]], toks, y, np.ones(23, np.float32))
+    want, ends = [], []
+    for i, after in ((3, names[3]), (7, names[7]), (1, unknown), (2, None)):
+        want += toks[i]
+        ends.append(len(want) - 1)
+        want += [after, SEP] if after is not None else []
+    assert b["ids"][0, :len(want)].tolist() == want and which.tolist() == [~3, ~7, 1, 2] and P.cost(n_tok, [~3, ~7, 1, 2]) == len(want) + 2
+    assert b["eos"][:4].tolist() == ends and b["w"][:4].tolist() == [0.5, 0.5, 1.0, 1.0] and b["y"][:4].tolist() == [3, 7, 1, 2]
+    # prediction: passages 0-5 (groups 0, 1, 2), references 10-19; siblings of the guessed family only, one per prompt and class, closest prompt last
+    family, guess = np.arange(18) // 6, np.array([10, 2, 3, 12, 13, 0])
+    lists = [[(0, 0), (0, 1), (1, 2)], [(0, 1)], [], [(0, 3), (0, 4), (1, 5)], [(1, 9)], []]
+    ref_y = y[10:20]                                          # classes 10-17, 0, 1 -> families 1 1 2 2 2 2 2 2 0 0
+    B, tr = H.load_base(C.Shards(str(base)), arch, mesh, jnp.float32), H.load_trainable(str(ck), arch, mesh)
+    with jax.set_mesh(mesh):
+        _, ev = H.make_steps(arch, mesh, ALPHA / R, 1.0, False, dict(dropout=0.0, smoothing=0.05, wd=0.0, clip=1.0), jnp.float32)
+        out, has = H.predict_shown(ev, tr, B, P, toks[:6], groups[:6], lists, toks[10:20], ref_y, guess, family, max_k=4, most=2)
+    assert has.tolist() == [True] * 5 + [False] and not out[5].any()
+    seqs = []
+    for front, back in (([11, 10], [0, 1, 2]), ([14, 13], [3, 4])):      # group 0 guesses families 1 and 0: references 0, 1 (family 1); group 1: 3, 4 (family 2)
+        ids, e = [], []
+        for i in front:
+            ids += toks[i] + [names[y[i]], SEP]
+        for m, i in enumerate(back):
+            ids += toks[i]
+            e.append((i, len(ids) - 1))
+            ids += [unknown, SEP] if m < len(back) - 1 else []
+        seqs.append((ids, e))
+    ref = _reference(model, sd, order, seqs)
+    _close(out[:5], np.stack([ref[i] for i in range(5)]))
+
+
+def test_show_twins_takes_the_right_passages():
+    cfg = dict(sep_id=5, names=list(range(60, 78)), unknown=80)
+    P, rng = H.Packer(cfg, 2, 512, 48), np.random.default_rng(0)
+    rows = [np.arange(g * 12, g * 12 + 12) for g in range(200)]            # 200 prompts x 12 models, two sources
+    model, prompt = np.tile(np.arange(12), 200), np.repeat(np.arange(200), 12)
+    source, family, n_tok = (np.arange(2400) // 7) % 2, np.arange(18) // 4, [30] * 2400
+    near = [[(g + 1) % 200, (g + 2) % 200] if g % 4 else [] for g in range(200)]
+    cl = C.training_clusters(rng, rows, model, n_tok, P, impostor=0.0, distinct=True)
+    home = [int(prompt[c[0]]) for c in cl]
+    out = H.show_twins(rng, cl, home, near, rows, model, family, source, n_tok, P, 0.6)
+    siblings, foreign, shown = [], [], 0
+    for c, g, o in zip(cl, home, out):
+        front = [~i for i in o if i < 0]
+        assert [i for i in o if i >= 0] == c and o[len(front):] == c and P.cost(n_tok, o) <= P.L and len(front) <= 7
+        shown += bool(front)
+        assert not front or near[g]
+        at = [int(prompt[i]) for i in front]
+        assert set(at) <= set(near[g]) and len({(p, int(model[i])) for p, i in zip(at, front)}) == len(front)
+        assert at == sorted(at, key=lambda p: -near[g].index(p))            # the closest prompt stands next to the passages
+        siblings += [family[model[i]] in {family[model[j]] for j in c} for i in front]
+        foreign += [source[i] != source[c[0]] for i in front]
+    assert 0.35 < shown / len(cl) < 0.55 and np.mean(siblings) > 0.6 and np.mean(foreign) > 0.6
+
+
 def test_the_t4_reader_reads_what_the_trainer_read(tmp_path, monkeypatch):
     """r27_context.py (torch, padded batches, both orders) against tpu_hybrid.predict, with transformers' model in fp32 as the base."""
     import types

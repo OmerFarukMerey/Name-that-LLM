@@ -494,6 +494,50 @@ LEARNED = '''def learned_mix(P):
 P = bicl_distinct(bicl_family(learned_mix(bicl_mix(blend(LP)))))
 '''
 
+# twins (exp134): labelled answers of the public pool to prompts on a passage's subject vote for its author; the votes (log-odds from
+# twins_worker.py, index and model from our kernel ntl-twins-index) are added to the finished mix with weight b. Any problem keeps the mix.
+TWINS = '''def twins_vote(P, b, which):
+    try:
+        import glob
+        import subprocess
+
+        work = "/kaggle/temp/twins"
+        os.makedirs(work, exist_ok=True)
+        pd.DataFrame({"id": test.id.astype(str).values, "text": test.text.fillna("").values}).to_csv(f"{work}/query.csv", index=False)
+        folder = os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-index/index/index.json", recursive=True))[0]))
+        gc.collect()
+        subprocess.run([sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "twins_worker.py"), "--query", f"{work}/query.csv",
+                        "--index", folder, "--out", f"{work}/twins.npz", "--which", which], check=True, timeout=2400)
+        z = np.load(f"{work}/twins.npz", allow_pickle=False)
+        assert z["ids"].astype(str).tolist() == test.id.astype(str).tolist() and z["labels"].astype(str).tolist() == list(LABELS)
+        assert z["z"].shape == P.shape and np.isfinite(z["z"]).all()
+        Q = rowsoftmax(np.log(np.maximum(P, 1e-15)) + b * z["z"].astype(np.float64))
+        log(f"topic twins at {b} ({which}):", int((Q.argmax(1) != P.argmax(1)).sum()), f"/ {len(P)} decisions change; closest prompt, median {np.median(z['closest']):.2f}")
+        return Q
+    except Exception as _e:  # noqa: BLE001
+        log("TOPIC TWINS SKIPPED, the mix stays:", repr(_e)[:300])
+        return P
+
+
+'''
+
+SMOKE_TWINS = r'''# Commit-run check of the topic twins on the scoring image: mount, index, model, time.
+if FAST_COMMIT:
+    import glob, os, subprocess, sys, time
+    import numpy as np, pandas as pd
+    _t = time.time()
+    _tr = pd.read_csv(Path(DATA) / "train.csv", dtype={"id": str}).groupby("model").sample(12, random_state=0).reset_index(drop=True)
+    os.makedirs("/kaggle/temp/twins-smoke", exist_ok=True)
+    _tr[["id", "text"]].to_csv("/kaggle/temp/twins-smoke/query.csv", index=False)
+    _f = os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/ntl-twins-index/index/index.json", recursive=True))[0]))
+    subprocess.run([sys.executable, "-u", "twins_worker.py", "--query", "/kaggle/temp/twins-smoke/query.csv", "--index", _f, "--out", "/kaggle/temp/twins-smoke/out.npz", "--which", "__WHICH__"], check=True)
+    _z = np.load("/kaggle/temp/twins-smoke/out.npz", allow_pickle=False)
+    _lab = _z["labels"].astype(str)
+    _acc = float((_lab[_z["z"].argmax(1)] == _tr.model.to_numpy()).mean())
+    assert _z["ids"].astype(str).tolist() == _tr.id.tolist() and np.isfinite(_z["z"]).all() and _acc > 0.10, _acc       # chance 0.056, official passages 0.2
+    print(f"twins smoke ok: accuracy {_acc:.3f} of the votes alone on {len(_tr)} train rows, {time.time() - _t:.0f} s", flush=True)
+'''
+
 SMOKE = r'''# Commit-run check of the Bi-Cluster readers on the scoring image: mounts, weights, forward, heads.
 if FAST_COMMIT:
     import os, time
@@ -618,7 +662,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -649,6 +693,11 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         fitted = json.dumps(json.loads(Path(stack).read_text(encoding="utf-8")), separators=(",", ":"))
         assert mix.count(a) == 1 and "'" not in fitted and "\\" not in fitted
         mix = mix.replace(a, f"STACK = '{fitted}'\n\n\n" + LEARNED)
+    if twins:           # {"b": weight, "which": "trees" | "linear" | "both"}
+        i, j = mix.index("P = bicl_distinct("), mix.index('write(P, "base blend")\n')
+        line = mix[i:j].rstrip("\n")
+        assert line.count("\n") == 0 and line.startswith("P = ")
+        mix = mix[:i] + TWINS + f"P = twins_vote({line[4:]}, {float(twins['b'])}, {twins.get('which', 'trees')!r})\n" + mix[j:]
     swap(cells, inf, 'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n',
          'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n' + runner)
     old = cells[inf]["source"]
@@ -763,7 +812,9 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         else:
             swap(cells, stage, '            "--max-cover",\n', f'            "{k}",\n            "{v}",\n            "--max-cover",\n')
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
+    after_run += [code(SMOKE_TWINS.replace("__WHICH__", twins.get("which", "trees")))] if twins else []
     learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
+    learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py")] if twins else []
     learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 else []
     inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
     if second_look:
@@ -800,6 +851,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + (f"; checkpoints trained further by us: {own}" if own else "")
         + (f"; the Qwen3.8-27B reader retrained by us reads whole prompt groups: {q38}" if q38 else "")
         + ("; the base ensemble's weights fitted on fresh passages of all 18 classes" if stack else "")
+        + (f"; labelled answers on the same subject vote with weight {twins['b']}" if twins else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
     out = dict(nb, cells=cells)
@@ -818,6 +870,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + [KIMI_TRAIN_KERNEL]
     if q38:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
+    if twins:
+        m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"]
     if own:
         m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + v.split(":")[0] for v in own.values()})
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:

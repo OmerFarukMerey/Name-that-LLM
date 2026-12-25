@@ -1,6 +1,6 @@
 """Extra inputs of the TPU trainer that travel with its code (private dataset ntl-tpu-code, see build_tpu_launch.py).
 
-    PYTHONPATH=src:kaggle/bicluster:experiments python kaggle/bicluster/build_tpu_data.py <scratch dir> [rows] [folds] [style]
+    PYTHONPATH=src:kaggle/bicluster:experiments python kaggle/bicluster/build_tpu_data.py <scratch dir> [rows] [folds] [style] [refs]
 
 more_rows.parquet     kirderf's generations through Kaggle's model proxy on prompts outside the evaluation. The trainer leaves
                       this author's sources out of the pool because 623 of his prompts are the `fresh` evaluation set; everything
@@ -9,6 +9,7 @@ official_folds.json   plausible definitions of "5 prompt-grouped folds" of the o
                       tarunnn123's run6a_closest never saw (its card names fold 0 but not the rule).
 style.npz             exp133: for every passage the trainer may draw, the log-odds that its style (topic words masked) is official
                       rather than the pool's; three fits against different pool samples, averaged. Key: 8-byte blake2b of the text.
+eval_refs.npz         exp135: the labelled topic twins of the judged passages (hashes of passages the trainer holds).
 """
 import hashlib
 import json
@@ -94,6 +95,33 @@ def folds():
     print(len(c), "fold definitions")
 
 
+def refs(S, prompts=6, least=0.10):
+    """exp135: for every judged passage the answers to the closest prompts among the passages the trainer has (none for the fresh rows
+    whose own prompt is in the pool)."""
+    import twins
+
+    tr = pd.read_csv(Path(__file__).resolve().parents[2] / "data/raw/train.csv", dtype={"id": str})
+    labels = sorted(tr.model.unique())
+    import exp134b_pairs as E
+
+    pool, key, sets = E.load(S)                                             # the pool without kirderf, the extra sets, prompts with 3+ models
+    m = pd.read_parquet(OUT / "more_rows.parquet")
+    p = pd.concat([pd.DataFrame(dict(text=pool.text, model=pool.model, source=pool.source_dataset, key=key)), pd.DataFrame(dict(text=m.text, model=m.model, source=m.source_dataset, key=m.prompt_key))], ignore_index=True)
+    x = twins.Index.build(p, labels, (), log=lambda *a: None)
+    h = np.array([int.from_bytes(hashlib.blake2b(t.encode(), digest_size=8).digest(), "little") for t in p.text], np.uint64)
+    known, out = np.load(S + "/fresh_known.npy"), {}
+    for name, d in sets.items():
+        P = x.pairs(d.text, top=prompts, least=least)
+        f = pd.DataFrame(dict(q=P["q"], rank=P["rank"], row=P["row"], label=P["label"], close=P["close"], off=np.abs(np.log(x.words[P["row"]]) - np.log(d.text.str.split().str.len().to_numpy()[P["q"]]))))
+        f = f.sort_values("off").drop_duplicates(["q", "rank", "label"]).sort_values(["q", "rank", "label"])      # one answer per model and prompt, the length nearest
+        if name == "fresh":
+            f = f[~known[f.q.to_numpy()]]
+        out.update({f"{name}__q": f.q.to_numpy().astype(np.int32), f"{name}__rank": f["rank"].to_numpy().astype(np.int8), f"{name}__h": h[f.row.to_numpy()], f"{name}__n": np.int64(len(d)),
+                    f"{name}__close": f.close.to_numpy().astype(np.float16)})
+        print(name, len(d), "passages,", f.q.nunique(), "with twins,", round(len(f) / max(1, f.q.nunique()), 1), "answers each; closest", round(float(f.groupby("q").close.max().median()), 2))
+    np.savez_compressed(OUT / "eval_refs.npz", **out)
+
+
 def style(S):
     import exp133_official_style as X
 
@@ -116,10 +144,12 @@ def style(S):
 
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    what = sys.argv[2:] or ["rows", "folds", "style"]
+    what = sys.argv[2:] or ["rows", "folds", "style", "refs"]
     if "rows" in what:
         more_rows(sys.argv[1])
     if "folds" in what:
         folds()
     if "style" in what:
         style(sys.argv[1])
+    if "refs" in what:
+        refs(sys.argv[1])

@@ -1,11 +1,12 @@
 """Start private Kaggle GPU runs one after another, inside the free weekly quota.
 
-    python kaggle/bicluster/gpu_queue.py "2026-12-26 00:00:20" ntl-kimi-train:5400 ntl-bicl-cross-phi4:3600 ...
+    python kaggle/bicluster/gpu_queue.py "2026-12-26 00:00:20" [--after <kernel>,<kernel>] ntl-kimi-train:5400 ntl-stack-a:12500 ...
 
 Waits (wall clock) for the UTC time, then pushes kaggle/bicluster/<kernel> in the given order. `:seconds` is the most a run is
 expected to take: a run starts only if the quota left covers it together with the runs that are still going (the account has
 pay-to-scale switched on, so the free limit must never be crossed). At most two GPU sessions run at once (Kaggle refuses a
-third; the push is then repeated). A kernel whose metadata is not private is never pushed. Ends when every run has ended.
+third; the push is then repeated). --after: the commits of the day's submissions go first (they need the same two sessions); the
+queue starts when each of them has a finished run, or after two hours. A kernel whose metadata is not private is never pushed. Ends when every run has ended.
 """
 import json
 import re
@@ -51,7 +52,9 @@ def quota_left():
 
 def main():
     start = datetime.strptime(sys.argv[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    todo = [(k.split(":")[0], float(k.split(":")[1])) for k in sys.argv[2:]]
+    args = sys.argv[2:]
+    first = args.pop(args.index("--after") + 1).split(",") if "--after" in args else []
+    todo = [(k.split(":")[0], float(k.split(":")[1])) for k in args if k != "--after"]
     for k, _ in todo:
         meta = json.loads((HERE / k / "kernel-metadata.json").read_text(encoding="utf-8"))
         assert meta["is_private"] is True and meta["id"] == f"omerfarukmerey/{k}", k
@@ -59,6 +62,12 @@ def main():
     print(now(), "waiting for", start, "| then", todo, flush=True)
     while datetime.now(timezone.utc) < start:
         time.sleep(20)
+    limit = time.time() + 7200
+    while first and time.time() < limit:
+        first = [k for k in first if status(k) not in ("COMPLETE", "ERROR")]
+        if first:
+            time.sleep(60)
+    print(now(), "submissions committed" if not first else f"not waiting any longer for {first}", flush=True)
     going, idle = {}, time.time()   # kernel -> (expected end, seconds); since when nothing has been started or ended
     while todo or going:
         for k in list(going):

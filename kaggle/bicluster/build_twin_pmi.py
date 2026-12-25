@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nlm"))
 HERE = Path(__file__).resolve().parent
 OWNER = "omerfarukmerey"
 DATA = HERE / "ntl-twin-refs"
-TOP, LEAST = 4, 0.12                    # prompts per passage, least closeness
+TOP, LEAST = 3, 0.12                    # prompts per passage, least closeness
 FAMILY = lambda l: l.split("-")[0]
 
 
@@ -42,6 +42,7 @@ def refs(S):
     d = pd.DataFrame(dict(q=q, g=g, close=close, label=lab, off=np.abs(ratio.astype(float)), row=row))
     d = d[(d.q >= fresh[0]) & (d.q <= fresh[-1]) & (d.close >= LEAST)]
     d["q"] -= fresh[0]
+    d = d[~np.load(S + "/fresh_known.npy")[d.q.to_numpy()]]                 # only prompts that no source of the pool holds
     d = d[fam[d.label.to_numpy()] == fam[guess[d.q.to_numpy()]]]
     d = d.sort_values("off").drop_duplicates(["q", "g", "label"])
     d = d[d.groupby(["q", "g"]).label.transform("size") >= 2].sort_values(["q", "g", "label"])

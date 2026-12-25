@@ -7,7 +7,7 @@ and their own source left out) turns the votes into one log-odds per model, whic
 
     index = Index.build(pool)  /  index.save(folder)  /  Index.load(folder)
     P = index.pairs(texts)                       similarities of passages to the answers of their closest prompts
-    F, names = features(P, len(texts))           [passages, 18, features]
+    F, names = features(P, len(texts), index.labels)      [passages, 18, features]
 """
 import json
 import os
@@ -194,24 +194,39 @@ class Index:
         return P
 
 
-SETTINGS = {"all": (60, 3.0, 0.1, False), "near": (10, 1.0, 0.3, True), "mid": (25, 2.0, 0.2, False)}
+# votes: (prompts used, power of the closeness, shrinkage, in units of the prompt's spread, compared with whom)
+SETTINGS = {"all": (60, 3.0, 0.1, False, "prompt"), "near": (10, 1.0, 0.3, True, "prompt"), "mid": (25, 2.0, 0.2, False, "prompt"),
+            "all_family": (60, 3.0, 0.1, False, "family"), "near_family": (10, 1.0, 0.3, True, "family"), "three": (3, 1.0, 0.2, False, "prompt")}
 
 
-def features(P, n, settings=SETTINGS):
-    """[n, 18, features]: one vote per view and setting (prompts used, power of the closeness, shrinkage, in units of the prompt's spread)."""
-    top = int(P["rank"].max()) + 1
-    key, cell = P["q"].astype(np.int64) * top + P["rank"], P["q"].astype(np.int64) * CLASSES + P["label"]
+def families(labels):
+    """The family of every label; Kimi and Qwen, alone in theirs, join GLM, their usual confusion."""
+    f = [l.split("-")[0] for l in labels]
+    f = ["glm" if x in ("kimi", "qwen3.8") else x for x in f]
+    u = sorted(set(f))
+    return np.array([u.index(x) for x in f])
+
+
+def features(P, n, labels, settings=SETTINGS):
+    """[n, 18, features]: one vote per view and setting; "family": the similarity against the mean of the author's siblings in that prompt."""
+    fam = families(labels)
+    top, k_f = int(P["rank"].max()) + 1, int(fam.max()) + 1
+    prompt, cell = P["q"].astype(np.int64) * top + P["rank"], P["q"].astype(np.int64) * CLASSES + P["label"]
+    sib = prompt * k_f + fam[P["label"]]
     out, names = [], []
-    for name, (t, power, shrink, scaled) in settings.items():
-        on = P["rank"] < t
-        k, c, w = key[on], cell[on], P["close"][on].astype(np.float64) ** power
-        size = np.bincount(k, minlength=n * top)
+    for name, (t, power, shrink, scaled, against) in settings.items():
+        on = np.flatnonzero(P["rank"] < t)
+        k, m = (sib[on], n * top * k_f) if against == "family" else (prompt[on], n * top)
+        c, w = cell[on], P["close"][on].astype(np.float64) ** power
+        size = np.maximum(np.bincount(k, minlength=m), 1)
+        if against == "family":                              # an only child says nothing about its siblings
+            w = w * (size[k] > 1)
         found = np.bincount(c, w, minlength=n * CLASSES).reshape(n, CLASSES)
         for v, s in P["views"].items():
             s = s[on].astype(np.float64)
-            d = s - (np.bincount(k, s, minlength=n * top) / np.maximum(size, 1))[k]
+            d = s - (np.bincount(k, s, minlength=m) / size)[k]
             if scaled:
-                sd = np.sqrt(np.bincount(k, d * d, minlength=n * top) / np.maximum(size, 1))
+                sd = np.sqrt(np.bincount(k, d * d, minlength=m) / size)
                 d = d / np.maximum(sd[k], 1e-3)
             out.append(np.bincount(c, w * d, minlength=n * CLASSES).reshape(n, CLASSES) / (found + shrink)), names.append(f"{v}/{name}")
         out.append(np.log1p(10 * found)), names.append(f"found/{name}")

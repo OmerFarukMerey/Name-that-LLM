@@ -301,15 +301,26 @@ init_state = C.init_state
 
 # ------------------------------------------------------------------------------------------------------------------------ batches
 class Packer(C.Packer):
-    """Sequences "passage <sep> passage ..." in rows of a fixed length; a passage is judged at its own last token."""
+    """Sequences "passage <sep> passage ..." in rows of a fixed length; a passage is judged at its own last token.
+
+    With names (exp135, cfg["names"]: one token per class, cfg["unknown"]) every passage but the last is followed by a marker: the name
+    of its author when that is known, else the unknown token. A cluster holds passage numbers; ~i stands for passage i with its author
+    shown. The marker comes after the judged token, so a shown passage can be learned from like any other."""
 
     def __init__(self, cfg, rows, length, slots, pad=0):
         self.cfg, self.B, self.L, self.S, self.pad = cfg, rows, length, slots, pad
-        self.sep, self.over, self.head = int(cfg["sep_id"]), 1, 0
+        self.names, self.unknown = cfg.get("names"), cfg.get("unknown")
+        self.sep, self.over, self.head = int(cfg["sep_id"]), 2 if self.names else 1, 0
+        self.shown_weight = float(cfg.get("shown_weight", 0.5))
         assert length % 64 == 0, length
 
-    def build(self, rows, toks, y=None, w=None, rules=None):
+    def cost(self, n_tok, cl):
+        return sum(n_tok[i if i >= 0 else ~i] + self.over for i in cl)
+
+    def build(self, rows, toks, y=None, w=None, rules=None, known=None):
+        """known: the class of every passage that is shown (in training: y)."""
         B, L, S = self.B, self.L, self.S
+        known = y if known is None else known
         b = dict(ids=np.full((B, L), self.pad, np.int32), pos=np.zeros((B, L), np.int32), seg=np.zeros((B, L), np.int32),
                  row=np.zeros(S, np.int32), eos=np.zeros(S, np.int32), size=np.zeros(S, np.int32), y=np.full(S, -1, np.int32),
                  w=np.zeros(S, np.float32), no=np.zeros((S, 18), bool))
@@ -320,16 +331,50 @@ class Packer(C.Packer):
                 ids, start = [], at
                 if rules is not None:
                     b["no"][s:s + len(cl)] = rules(cl)
-                for m, i in enumerate(cl):
-                    ids += ([self.sep] if m else []) + list(toks[i])
+                for m, e in enumerate(cl):
+                    i = e if e >= 0 else ~e
+                    ids += list(toks[i])
                     b["row"][s], b["eos"][s], b["size"][s] = r, start + len(ids) - 1, len(cl)
-                    b["y"][s], b["w"][s] = 0 if y is None else y[i], 1.0 if w is None else w[i]
-                    which.append(i)
+                    b["y"][s] = 0 if y is None else y[i]
+                    b["w"][s] = (1.0 if w is None else w[i]) * (self.shown_weight if e < 0 else 1.0)
+                    which.append(e)
                     s += 1
+                    if m < len(cl) - 1:
+                        if self.names:
+                            ids.append(int(self.names[int(known[i])]) if e < 0 else int(self.unknown))
+                        ids.append(self.sep)
                 at = start + len(ids)
                 b["ids"][r, start:at], b["pos"][r, start:at], b["seg"][r, start:at] = ids, np.arange(len(ids)), j + 1
         assert s <= S
         return b, np.asarray(which)
+
+
+def show_twins(rng, clusters, home, near, rows, model, family, source, n_tok, packer, p, most=7):
+    """Puts labelled answers to a near-twin prompt in front of a share p of the clusters: mostly siblings of one of the cluster's
+    authors (as a submission would look them up), mostly from other sources than the cluster's, one per model and prompt."""
+    out = []
+    for c, g in zip(clusters, home):
+        if not near[g] or rng.random() >= p:
+            out.append(c)
+            continue
+        room, want, inside = packer.L - packer.cost(n_tok, c), int(rng.integers(2, most + 1)), set(c)
+        focus, own, refs = family[model[c[int(rng.integers(len(c)))]]], source[c[0]], []
+        for t in near[g]:                                  # the closest first; some are passed over
+            if len(refs) >= want or rng.random() < 0.3:
+                continue
+            seen = set()
+            for i in rng.permutation(rows[t]):
+                i = int(i)
+                if int(model[i]) in seen or i in inside or (source[i] == own and rng.random() < 0.7) or (family[model[i]] != focus and rng.random() < 0.75):
+                    continue
+                if len(refs) >= want or room < n_tok[i] + packer.over:
+                    break
+                refs.append(i)
+                inside.add(i)
+                seen.add(int(model[i]))
+                room -= n_tok[i] + packer.over
+        out.append([~i for i in refs[::-1]] + list(c))      # the closest prompt stands next to the passages
+    return out
 
 
 def predict(eval_step, train, base, packer, toks, groups, max_k=6):
@@ -365,6 +410,36 @@ def predict(eval_step, train, base, packer, toks, groups, max_k=6):
     return C_lsm(total / n[:, None]), alone, multi
 
 
+def predict_shown(eval_step, train, base, packer, toks, groups, refs, ref_toks, ref_y, guess, family, max_k=4, most=7):
+    """The reading with labelled twins in front. refs: per passage [(rank of the prompt, number of a reference passage)], closest prompt
+    first; ref_toks / ref_y: the reference passages; guess: per passage the class it was read as without them (its family is looked up).
+    -> log-probabilities, and which passages had a labelled answer in front (the others keep zeros)."""
+    n = len(toks)
+    every, known = list(toks) + list(ref_toks), np.concatenate([np.zeros(n, np.int64), np.asarray(ref_y, np.int64)])
+    n_tok = [len(t) for t in every]
+    clusters, seqs = C.make_clusters(groups, n_tok[:n], max_k, packer.L // 2, packer.over), []
+    for c in clusters:
+        fams, room, seen, got = {int(family[guess[i]]) for i in c}, packer.L - packer.cost(n_tok, c), set(), []
+        for rank, r in sorted((x for i in c for x in refs[i]), key=lambda x: x[0]):
+            if len(got) >= most:
+                break
+            key = (rank, int(ref_y[r]))
+            if r in seen or key in seen or int(family[ref_y[r]]) not in fams or room < n_tok[n + r] + packer.over:
+                continue
+            seen.update((r, key))
+            got.append(n + r)
+            room -= n_tok[n + r] + packer.over
+        if got:
+            seqs.append([~i for i in got[::-1]] + list(c))
+    out, has = np.zeros((n, 18)), np.zeros(n, bool)
+    for rows in packer.batches(seqs, n_tok, window=10**9):
+        b, which = packer.build(rows, every, known=known)
+        lp = np.asarray(eval_step(train, base, b)[0])[: len(which)]
+        k = which >= 0
+        out[which[k]], has[which[k]] = lp[k], True
+    return out, has
+
+
 def C_lsm(z):
     z = z - z.max(1, keepdims=True)
     return z - np.log(np.exp(z).sum(1, keepdims=True))
@@ -393,12 +468,15 @@ def export(train, arch, meta, out, dtype=np.float32):
     assert all(np.isfinite(v).all() for v in sd.values()), "non-finite adapter"
     save_file(sd, os.path.join(out, "adapter_model.safetensors"))
     cfg = {"r": meta["cfg"]["r"], "lora_alpha": meta["cfg"]["alpha"], "task_type": "SEQ_CLS", "labels": order, "separator": meta["cfg"]["sep_id"]}
+    if meta["cfg"].get("names"):                            # the author markers, by label
+        cfg.update(names=dict(zip(meta["labels"], map(int, meta["cfg"]["names"]))), unknown=int(meta["cfg"]["unknown"]))
     json.dump(cfg, open(os.path.join(out, "adapter_config.json"), "w"), indent=1)
     json.dump(meta, open(os.path.join(out, "meta.json"), "w"))
 
 
-def make_meta(ckpt, sep_id, max_pass_len=384):
+def make_meta(ckpt, sep_id, max_pass_len=384, names=None, unknown=None):
     """What tpu_run.py expects of a checkpoint's meta.json."""
     _, cfg = adapter_config(ckpt)
+    more = {"names": [int(i) for i in names], "unknown": int(unknown)} if names else {}
     return {"labels": sorted(cfg.get("labels") or E162), "cfg": {"r": int(cfg["r"]), "alpha": float(cfg["lora_alpha"]), "layers": [0], "block_scale": 1.0,
-                                                                "bessel_center": False, "max_pass_len": max_pass_len, "sep_id": int(sep_id)}}
+                                                                "bessel_center": False, "max_pass_len": max_pass_len, "sep_id": int(sep_id), **more}}

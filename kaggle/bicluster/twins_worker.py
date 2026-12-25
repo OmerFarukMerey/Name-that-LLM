@@ -1,0 +1,59 @@
+"""The topic-twin votes of the test passages (twins.py), in a process of their own: the index takes about 5 GB of memory.
+
+    python twins_worker.py --query query.csv --index <folder of ntl-twins-index> --out twins.npz [--which trees|linear|both]
+
+out: ids, z (rows x 18, log-odds per model, mean 0 in a row; label order in `labels`), closest (similarity of the nearest prompt)
+"""
+import argparse
+import os
+import time
+
+import numpy as np
+import pandas as pd
+
+import twins
+
+T0 = time.time()
+log = lambda *a: print(f"[twins {time.time() - T0:5.0f}s]", *a, flush=True)
+
+
+def model_scores(folder, F, names, which):
+    m = np.load(folder + "/model.npz", allow_pickle=False)
+    assert m["names"].astype(str).tolist() == list(names), "the model was fitted on other votes"
+    out = []
+    if which in ("linear", "both"):
+        c = m["cols"]
+        out.append(F[:, :, c] / m["sd"][c] @ m["w"])
+    if which in ("trees", "both"):
+        import lightgbm as lgb
+
+        rows = np.concatenate([F.reshape(-1, F.shape[2]), np.tile(np.arange(18), len(F))[:, None]], 1).astype(np.float32)
+        out.append(lgb.Booster(model_file=folder + "/trees.txt").predict(rows).reshape(-1, 18))
+    return np.mean([twins.centred(z) for z in out], 0)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--query", required=True)
+    p.add_argument("--index", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--which", default="trees")
+    a = p.parse_args()
+    q = pd.read_csv(a.query, dtype={"id": str})
+    q["text"] = q.text.fillna("").astype(str)
+    x = twins.Index.load(a.index + "/index")
+    log("index loaded:", len(x.label), "passages,", len(x.members), "prompts, views", list(x.mat))
+    P = x.pairs(q.text)
+    log("pairs", len(P["q"]))
+    F, names = twins.features(P, len(q), x.labels)
+    z = model_scores(a.index, F.astype(np.float32), names, a.which)
+    found = F[:, :, names.index("closest")][:, 0]
+    z[found <= 0] = 0.0                                          # a passage without any twin gets no vote
+    assert np.isfinite(z).all() and z.shape == (len(q), 18)
+    np.savez(a.out + ".tmp.npz", ids=q.id.to_numpy().astype("U"), z=z.astype(np.float32), closest=found.astype(np.float32), labels=np.array(x.labels))
+    os.replace(a.out + ".tmp.npz", a.out)
+    log("closest prompt: quantiles", np.quantile(found, [0.1, 0.25, 0.5, 0.75, 0.9]).round(2).tolist(), "| spread of the votes", round(float(z.std()), 3))
+
+
+if __name__ == "__main__":
+    main()

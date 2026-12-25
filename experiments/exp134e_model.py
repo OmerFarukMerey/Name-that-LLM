@@ -22,46 +22,74 @@ say = lambda *a: print(f"[{time.time() - T0:6.0f}s]", *a, flush=True)
 lsm = lambda z: z - np.logaddexp.reduce(z, 1, keepdims=True)
 
 
+VIEWS = ("words1", "words13", "phrases23", "opening", "closing", "style", "syntax")          # chars35: 442 million entries for little
+
+
 def table(S, n_pool):
     import exp134b_pairs as E
 
     pool, key, sets = E.load(S)
     labels = sorted(sets["official"].model.unique())
     ix = {l: i for i, l in enumerate(labels)}
-    x = twins.Index.build(pd.DataFrame(dict(text=pool.text, model=pool.model, source=pool.source_dataset, key=key)), labels, log=say)
-    out = dict(labels=np.array(labels))
+    x = twins.Index.build(pd.DataFrame(dict(text=pool.text, model=pool.model, source=pool.source_dataset, key=key)), labels, VIEWS, log=say)
+
+    def save(name, P, y, **more):
+        v = {f"v_{k}": a.astype(np.float16) for k, a in P["views"].items()}
+        np.savez(f"{S}/twin_pairs_{name}.npz", q=P["q"].astype(np.int32), rank=P["rank"].astype(np.int16), close=P["close"], label=P["label"].astype(np.int8), y=y, labels=np.array(labels), **v, **more)
+        say(name, len(y), "passages,", len(P["q"]), "pairs")
+
     for name, d in sets.items():
-        P = x.pairs(d.text)
-        F, names = twins.features(P, len(d))
-        out[f"{name}__F"], out[f"{name}__y"] = F.astype(np.float32), d.model.map(ix).to_numpy()
-        say(name, F.shape, "pairs", len(P["q"]))
+        save(name, x.pairs(d.text), d.model.map(ix).to_numpy())
     own = np.random.default_rng(1).choice(len(pool), n_pool, replace=False)
-    parts = []
-    for a in range(0, n_pool, 8000):
+    for k, a in enumerate(range(0, n_pool, 8000)):
         i = own[a:a + 8000]
-        P = x.pairs(pool.text.iloc[i], home=x.group[i], source=x.source[i])
-        parts.append(twins.features(P, len(i))[0].astype(np.float32))
-        say("pool passages", a + len(i))
-        out.update(pool__F=np.concatenate(parts), pool__y=x.label[own[: a + len(i)]].astype(int), pool__group=x.group[own[: a + len(i)]], pool__source=x.source[own[: a + len(i)]], names=np.array(names))
-        np.savez(S + "/exp134_features.npz", **out)
+        save(f"pool{k}", x.pairs(pool.text.iloc[i], home=x.group[i], source=x.source[i]), x.label[i].astype(int), group=x.group[i], source=x.source[i])
 
 
-def logit(F, y, lam=1e-3, offset=True):
+def read_pairs(path):
+    z = np.load(path, allow_pickle=False)
+    P = dict(q=z["q"].astype(np.int64), rank=z["rank"].astype(np.int64), close=z["close"], label=z["label"].astype(np.int64), views={k[2:]: z[k] for k in z.files if k.startswith("v_")})
+    return P, z["y"], {k: z[k] for k in ("group", "source") if k in z.files}, z["labels"].astype(str).tolist()
+
+
+def tables(S):
+    """{set: (features, y)} and the pool's (features, y, prompt), feature names."""
+    import glob
+
+    out, parts, names = {}, [], None
+    for s in ("official", "stack", "exam", "fresh"):
+        P, y, _, labels = read_pairs(f"{S}/twin_pairs_{s}.npz")
+        F, names = twins.features(P, len(y), labels)
+        out[s] = (F.astype(np.float32), y)
+    for f in sorted(glob.glob(f"{S}/twin_pairs_pool*.npz")):
+        P, y, more, labels = read_pairs(f)
+        parts.append((twins.features(P, len(y), labels)[0].astype(np.float32), y, more["group"]))
+    return out, tuple(np.concatenate([p[i] for p in parts]) for i in range(3)), names
+
+
+def balance(y):
+    """Every author counts the same, as in the metric; the pool's own label mix must not become a prior."""
+    c = np.bincount(y, minlength=18)
+    return (len(y) / 18 / np.maximum(c, 1))[y]
+
+
+def logit(F, y, lam=1e-3):
     n, k = np.arange(len(y)), F.shape[2]
+    u = balance(y) / len(y)
 
     def f(t):
         z = F @ t[:k] + t[k:]
         P = np.exp(lsm(z))
         D = P.copy()
         D[n, y] -= 1
-        g = np.r_[np.einsum("nc,ncf->f", D, F) / len(y) + 2 * lam * t[:k], D.mean(0) if offset else np.zeros(18)]
-        return -np.log(P[n, y]).mean() + lam * (t[:k] ** 2).sum(), g
+        D *= u[:, None]
+        return -(u * np.log(P[n, y])).sum() + lam * (t[:k] ** 2).sum(), np.r_[np.einsum("nc,ncf->f", D, F) + 2 * lam * t[:k], D.sum(0)]
 
     t = minimize(f, np.zeros(k + 18), jac=True, method="L-BFGS-B", options=dict(maxiter=400)).x
     return t[:k], t[k:]
 
 
-def boosted(F, y, valid, rounds=600, **over):
+def boosted(F, y, valid, rounds=1500, **over):
     """LightGBM over (passage, model) rows with the softmax over a passage's 18 rows as the objective."""
     import lightgbm as lgb
 
@@ -74,14 +102,17 @@ def boosted(F, y, valid, rounds=600, **over):
     def loss(pred, data):
         z = pred.reshape(-1, 18)
         P = np.exp(lsm(z))
-        Y = data.get_label().reshape(-1, 18)
-        return (P - Y).ravel(), np.maximum(2 * P * (1 - P), 1e-3).ravel()
+        Y, u = data.get_label().reshape(-1, 18), weight[len(z)][:, None]
+        return (u * (P - Y)).ravel(), np.maximum(2 * u * P * (1 - P), 1e-3).ravel()
 
     def nll(pred, data):
         z = lsm(pred.reshape(-1, 18))
-        return "nll", float(-(z * data.get_label().reshape(-1, 18)).sum(1).mean()), False
+        u = weight[len(z)]
+        return "nll", float(-(u * (z * data.get_label().reshape(-1, 18)).sum(1)).sum() / u.sum()), False
 
     one = lambda v: np.eye(18)[v].ravel()
+    assert (~valid).sum() != valid.sum()
+    weight = {int((~valid).sum()): balance(y[~valid]), int(valid.sum()): balance(y[valid])}          # by the size of the set
     tr = lgb.Dataset(rows(F[~valid]), one(y[~valid]), categorical_feature=[cols], free_raw_data=False)
     va = lgb.Dataset(rows(F[valid]), one(y[valid]), reference=tr, categorical_feature=[cols], free_raw_data=False)
     log = {}
@@ -123,44 +154,43 @@ class Judge:
 
 
 def fit(S):
-    z = np.load(S + "/exp134_features.npz", allow_pickle=False)
-    names, F, y, g = z["names"].astype(str), z["pool__F"], z["pool__y"], z["pool__group"]
+    sets, (F, y, g), names = tables(S)
+    names = np.array(names)
     sd = F.std((0, 1)) + 1e-9
     j = Judge(S)
-    sets = ("official", "stack", "exam", "fresh")
-    G = {s: z[s + "__F"] for s in sets}
+    say("pool passages", len(y), "features", len(names))
 
     def report(name, f):
         acc = []
-        for s in sets:
-            v, t = f(G[s]), z[s + "__y"]
+        for s, (H, t) in sets.items():
+            v = f(H)
             cls = sorted(set(t))
             p = np.array(cls)[v[:, cls].argmax(1)]
             acc.append(f"{s} {np.mean([(p[t == c] == c).mean() for c in cls]):.4f}")
-        print(f"{name:42s} alone: {', '.join(acc)} | on the mix: {j(f(G['fresh']))}", flush=True)
+        print(f"{name:46s} alone: {', '.join(acc)} | on the mix: {j(f(sets['fresh'][0]))}", flush=True)
 
-    print("pool passages", len(y), "features", len(names))
     u = np.unique(g)
-    valid = np.isin(g, np.random.default_rng(0).permutation(u)[: len(u) // 5])
-    views = sorted({n.split("/")[0] for n in names if "/" in n})
-    for label, cols in (("linear, all", [i for i, n in enumerate(names) if n != "closest"]), ("linear, words13 + phrases23", [i for i, n in enumerate(names) if n.split("/")[0] in ("words13", "phrases23", "found")]),
-                        ("linear, no chars35 / style", [i for i, n in enumerate(names) if n.split("/")[0] not in ("chars35", "style", "closest")])):
-        w, a = logit(F[~valid][:, :, cols] / sd[cols], y[~valid])
-        v = -lsm(F[valid][:, :, cols] / sd[cols] @ w + a)[np.arange(valid.sum()), y[valid]].mean()
-        report(f"{label} (pool NLL {v:.4f})", lambda H: H[:, :, cols] / sd[cols] @ w)
-        if label == "linear, all":
-            o = np.argsort(-np.abs(w))[:14]
-            print("   largest weights", {names[cols[i]]: round(float(w[i]), 3) for i in o})
-    m, f, v = boosted(F, y, valid)
-    report(f"trees (pool NLL {v:.4f}, {m.best_iteration} rounds)", f)
-    imp = sorted(zip(m.feature_importance("gain"), list(names) + ["model"]), reverse=True)[:14]
-    print("   gain", {n: int(g_) for g_, n in imp})
-    w, a = logit(F[~valid][:, :, :-1] / sd[:-1], y[~valid])
-    report("linear + trees", lambda H: (H[:, :, :-1] / sd[:-1] @ w + twins.centred(f(H))) / 2)
+    valid = np.isin(g, np.random.default_rng(0).permutation(u)[: len(u) // 6])
+    yv, uv = y[valid], balance(y[valid])
+    nll = lambda z: float(-(uv * lsm(z)[np.arange(len(yv)), yv]).sum() / uv.sum())
+    cols = np.flatnonzero(names != "closest")
+    old = np.array([i for i in cols if names[i].split("/")[1] in ("all", "near", "mid")])
+    res = {}
+    for label, c in (("linear, the three first settings", old), ("linear, all", cols)):
+        w, a = logit(F[~valid][:, :, c] / sd[c], y[~valid])
+        res[label] = lambda H, w=w, c=c: H[:, :, c] / sd[c] @ w
+        report(f"{label} (pool NLL {nll(res[label](F[valid]) + a):.4f})", res[label])
+    for label, c, over in (("trees, the three first settings", np.r_[old, len(names) - 1], {}), ("trees, all", np.arange(len(names)), {}), ("trees, all, small steps", np.arange(len(names)), dict(learning_rate=0.03, num_leaves=63, min_data_in_leaf=800))):
+        m, f, v = boosted(F[:, :, c], y, valid, **over)
+        res[label] = lambda H, f=f, c=c: f(H[:, :, c])
+        report(f"{label} (pool NLL {v:.4f}, {m.best_iteration} rounds)", res[label])
+    imp = sorted(zip(m.feature_importance("gain"), list(names) + ["model"]), reverse=True)[:16]
+    print("   gain", {str(n): int(g_) for g_, n in imp})
+    report("linear + trees", lambda H: (twins.centred(res["linear, all"](H)) + twins.centred(res["trees, all"](H))) / 2)
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "table":
-        table(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 40000)
+        table(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 48000)
     else:
         fit(sys.argv[2])

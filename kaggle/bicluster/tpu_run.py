@@ -96,6 +96,29 @@ def test_groups(prompt, seed):
     return out
 
 
+REFS = {}
+
+
+def look_up(pool, toks, y, tr):
+    """exp135: for every judged passage the pool's answers to the prompts closest to its subject (build_tpu_data.py), as
+    {set: (per passage [(rank of the prompt, number)], tokens, classes)}; the closest prompt comes first."""
+    if not (A.get("eval_refs") and os.path.isfile(A["eval_refs"]) and A.get("show_p")):
+        return
+    h = hash64(pool.text)
+    o = np.argsort(h)
+    with np.load(A["eval_refs"], allow_pickle=False) as z:
+        for name in sorted({k.split("__")[0] for k in z.files}):
+            q, rank, want, n = (z[f"{name}__{k}"] for k in ("q", "rank", "h", "n"))
+            at = o[np.minimum(np.searchsorted(h[o], want), len(o) - 1)]
+            ok = h[at] == want
+            use, number = np.unique(at[ok], return_inverse=True)
+            lists = [[] for _ in range(int(n))]
+            for i, r, j in zip(q[ok], rank[ok], number):
+                lists[i].append((int(r), int(j)))
+            REFS[name] = ([sorted(v) for v in lists], [toks[i] for i in use], y[use])
+            log(f"labelled twins for {name}: {ok.mean():.3f} of {len(q)} found in the pool, {np.mean([len(v) for v in lists]):.1f} answers per passage")
+
+
 def load_data(labels, tok, max_len):
     ix = {l: i for i, l in enumerate(labels)}
     enc = lambda s: [e.ids[:max_len] for e in tok.encode_batch([str(t) for t in s], add_special_tokens=False)]
@@ -164,7 +187,8 @@ def load_data(labels, tok, max_len):
         f"sources, {keep.sum():.0f} per pass; mean tokens "
         f"{np.mean([len(t) for t in toks]):.0f}; classes {dict(zip(labels, n_c.tolist()))}")
     off = dict(toks=enc(tr.text), y=tr.model.map(ix).to_numpy(), key=("T:" + tr.prompt_id.astype(str)).to_numpy(), prompt=tr.prompt_id.astype(str).to_numpy())
-    data = dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key))
+    data = dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key), source=pd.factorize(pool.source_dataset)[0])
+    look_up(pool, toks, y, tr)
     if style is not None and A.get("close_passages"):       # the late stage: prompts by how official their passages look
         v = pd.Series(f * likeness(style, y, A["close_power"], 0.02, 20.0)).groupby(key).transform("mean").to_numpy()
         lo, hi = 0.0, 1e3
@@ -207,6 +231,15 @@ def evaluate(tag, train, sets, save=True):
         dump.update({f"{name}__{k}": v for k, v in getattr(M.predict, "extra", {}).items()})
         dump.update({f"{name}__plain": plain.astype(np.float32), f"{name}__cent": cent.astype(np.float32), f"{name}__multi": multi,
                      f"{name}__ids": ids.astype("U"), f"{name}__y": y, f"{name}__groups": groups})
+        if name in A.get("shown_sets", {}).get(tag, A.get("shown_sets", {}).get("mid", []) if tag.startswith("s1_") else []) and name in REFS:
+            t = time.time()
+            lists, ref_toks, ref_y = REFS[name]
+            shown, has = M.predict_shown(EVAL, train, BASE, PACK, toks, groups, lists, ref_toks, ref_y, plain.argmax(1), FAMILY)
+            both = np.where(has[:, None], shown, plain)
+            dump.update({f"{name}__shown": shown.astype(np.float32), f"{name}__has": has})
+            i = np.flatnonzero(has)
+            res[name].update(shown=ba(both), nll_shown=nll(both), has=float(has.mean()), acc_has=float((plain[i].argmax(1) == y[i]).mean()), acc_has_shown=float((shown[i].argmax(1) == y[i]).mean()),
+                             nll_has=float(-plain[i, y[i]].mean()), nll_has_shown=float(-shown[i, y[i]].mean()), seconds_shown=round(time.time() - t, 1))
         assert np.isfinite(plain).all()
         if name == "pairs":
             hit = PAIRS.assign(hit=plain.argmax(1) == y)[PAIRS.role == "x"].groupby(["source", "setting"]).hit.mean()
@@ -304,6 +337,10 @@ def batch_stream(data, passes, copies_of=None):
     distinct = bool(A.get("distinct"))
     rules = None if distinct else lambda c: C.excluded(c, model, prompt, copies)
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
+    show = bool(HYBRID and A.get("show_p") and data.get("near"))
+    if show:
+        near_all = list(data["near"]) + [[]] * len(rows2)
+        source = np.concatenate([data["source"], np.full(len(toks) - len(data["source"]), -1)])
     for _ in range(passes):
         now = np.flatnonzero(RNG.random(len(rows)) < chance)
         cl = C.training_clusters(RNG, [rows[i] for i in now], model, n_tok, PACK, impostor=A["impostor"], n_all=len(data["toks"]),
@@ -311,9 +348,14 @@ def batch_stream(data, passes, copies_of=None):
         for _ in range(copies_of[1] if copies_of is not None else 0):
             cl += C.training_clusters(RNG, rows2, model, n_tok, PACK, impostor=0.0, distinct=distinct)
         cl = [cl[i] for i in RNG.permutation(len(cl))]
-        for r in PACK.batches(cl, n_tok):
-            b, which = PACK.build(r, toks, y, w, rules)
-            yield b, int((b["seg"] > 0).sum())
+        for k in range(0, len(cl), 600):                     # the packer's own window; labelled twins are looked up as they are needed
+            part_ = cl[k:k + 600]
+            if show:
+                home = [max(h, key=h.count) for h in ([int(prompt[i]) for i in c] for c in part_)]
+                part_ = M.show_twins(RNG, part_, home, near_all, rows, model, FAMILY, source, n_tok, PACK, A["show_p"], A.get("show_most", 7))
+            for r in PACK.batches(part_, n_tok):
+                b, which = PACK.build(r, toks, y, w, rules)
+                yield b, int((b["seg"] > 0).sum())
 
 
 log("jax", jax.__version__, "devices", jax.devices(), memory())
@@ -332,10 +374,18 @@ from tokenizers import Tokenizer  # noqa: E402
 tokenizer = Tokenizer.from_file(os.path.join(A["base"], "tokenizer.json"))
 tokenizer.no_padding()
 tokenizer.no_truncation()
-META = M.make_meta(A["ckpt"], tokenizer.token_to_id("<|im_start|>"), A["max_pass_len"]) if HYBRID else json.load(open(os.path.join(A["ckpt"], "meta.json")))
+if HYBRID:
+    # exp135: a passage whose author is known is followed by a letter for its class, any other by a question mark
+    marks = [tokenizer.token_to_id(t) for t in A.get("marks", ["\u0120" + c for c in "ABCDEFGHIJKLMNOPQR?"])] if A.get("show_p") else None
+    assert marks is None or (None not in marks and len(set(marks)) == 19), marks
+    META = M.make_meta(A["ckpt"], tokenizer.token_to_id("<|im_start|>"), A["max_pass_len"], *((marks[:18], marks[18]) if marks else ()))
+else:
+    META = json.load(open(os.path.join(A["ckpt"], "meta.json")))
 CFG = META["cfg"]
 LABELS = META["labels"]
 assert LABELS == sorted(LABELS) and len(LABELS) == 18
+_f = ["glm" if l.split("-")[0] in ("kimi", "qwen3.8") else l.split("-")[0] for l in LABELS]     # Kimi and Qwen join GLM, their usual confusion
+FAMILY = np.array(A["families"]) if A.get("families") else np.unique(_f, return_inverse=True)[1]
 EVALS, POOL, OFFICIAL = load_data(LABELS, tokenizer, A["max_pass_len"])
 ahead.join()
 MESH, ARCH = C.devices_mesh(), M.Arch(A["base"], CFG["layers"])
@@ -385,6 +435,8 @@ with jax.set_mesh(MESH):
             inside = np.isin(OFFICIAL["prompt"], sorted(HELD))
             pick = np.flatnonzero(inside)
             EVALS["official"] = ([toks_[i] for i in pick], groups_[pick], y_[pick], ids_[pick])
+            if "official" in REFS:
+                REFS["official"] = ([REFS["official"][0][i] for i in pick], *REFS["official"][1:])
             LEARN = part(OFFICIAL, np.flatnonzero(~inside))
             ho = LAST["official"][pick]
             log(f"held out: {len(pick)} official passages; the published reader reads {np.mean([(ho[y_[pick] == c].argmax(1) == c).mean() for c in sorted(set(y_[pick]))]):.4f} of them (balanced), "
@@ -392,6 +444,7 @@ with jax.set_mesh(MESH):
         else:
             log("no fold stands out: nothing is held out")
             EVALS.pop("official")
+            REFS.pop("official", None)
     soup = float(A.get("soup", 0.0))                        # the share of the new weights in their average with the published ones
     PUBLISHED = jax.device_get(TRAIN) if soup else None
     state, key = C.init_state(TRAIN), jax.random.PRNGKey(A.get("seed", 0))
@@ -429,7 +482,8 @@ with jax.set_mesh(MESH):
         steps2 = int(steps_of(A["stage2_passes"] * len(LEARN["toks"])))
         steps3 = int(steps_of(A["stage2_passes"] * len(OFFICIAL["toks"]))) if HELD else 0
         close = int(steps_of(float(CLOSE["keep"].sum()))) if CLOSE else 0
-        read = lambda tag: 1.05 * per_row * size(tag)
+        # a reading with labelled twins costs about 1.2 of the three readings without
+        read = lambda tag: 1.05 * per_row * (size(tag) + 1.2 * sum(len(EVALS[n][0]) for n in A.get("shown_sets", {}).get(tag, []) if n in REFS and n in EVALS))
         # what has to happen after each stage, from the end backwards
         after3 = 120 + (read("soup") + 40 if soup else 0)
         after2 = after3 + (steps3 * sec * 1.1 + read("all") + 40 if steps3 else 0)

@@ -14,6 +14,8 @@ Writes the fitted parts for kaggle/bicluster/stack_mix.py.
 --reader <name>=<eval_*.npz of a TPU session>[:plain|alone|shown|both] (may be repeated): retrained readers, see take_in. A new one gets a
 part of its own in front: the passages it did not read fall back to the part without it.
 --lp <name>=<pred_*.npz of exp150b>: a further member of the base blend (the own n-gram model); weight 0 in the hand-set mix.
+--votes <votes.npz of ntl-twins-model>: the topic-twin votes as a member too. With either, the file holds the parts with these members
+first and the parts without them behind: a submission that lacks one falls back.
 """
 import json
 import os
@@ -32,6 +34,9 @@ import stack_mix as M
 S = "/private/tmp/claude-501/s/266829341968/scratchpad"
 WEIGHTS = dict(W0, bicl_gemma=0.2652, bicl_olmo=0.1637)
 FAST = ("bicl_phi4", "bicl_q14")
+# members the hand-set mix does not have: where the fit starts and how far it may go cheaply (exp150e, exp137)
+PRIOR = {"ngram": 0.3, "votes": 0.3, "mbert": 0.3}
+start_of = lambda names, w: np.array([PRIOR.get(n, v) if v == 0 else v for n, v in zip(names, w)])
 LAMS = (3e-4, 1e-3, 3e-3, 1e-2, 3e-2)
 # the submissions run without these: stack_mix leaves out a part with a term that is not there, so no weight may be fitted for them.
 # STACK_ALL=1 keeps them, to measure what they would add.
@@ -148,6 +153,18 @@ def add_lp(D, ids, specs, rows="stack"):
     return D
 
 
+def add_votes(D, ids, path, rows="stack"):
+    """The topic-twin votes (additive scores) as a base member "votes"; kirderf's rows: the votes of the local index (exp134i)."""
+    import twins
+
+    with np.load(path, allow_pickle=False) as z:
+        i = pd.Series(range(len(z[rows + "__ids"])), index=z[rows + "__ids"].astype(str)).loc[ids].to_numpy()
+        assert z["labels"].astype(str).tolist() == list(D.labels)
+        D.LP["votes"] = twins.combine(*(z[f"{rows}__{k}"][i].astype(np.float64) for k in ("linear", "trees", "trees_family")), D.labels)
+    D.extra.append("votes")
+    return D
+
+
 def blocks(X, labels):
     """X, then one copy per family holding only the split inside it."""
     fam = [M.family(l) for l in labels]
@@ -188,6 +205,9 @@ def cross(D, readers, reps=2, K=8, weight=None):
     X, names, w0 = D.terms(readers)
     XF, fams = blocks(X, D.labels)
     ups, out = np.unique(D.prompt), {"hand": [np.tensordot(w0, X, 1)] * reps, "global": [], "family": []}
+    if D.extra:                                             # the hand-set mix with the new members simply added
+        out = {"hand": out["hand"], "hand + new": [np.tensordot(start_of(names, w0), X, 1)] * reps, "global": [], "family": []}
+    w0 = start_of(names, w0)
     picked = []
     for rep in range(reps):
         fold = dict(zip(ups, np.random.default_rng(rep).permutation(len(ups)) % K))
@@ -215,6 +235,7 @@ def official_likeness(D, ids, low=0.1, high=6.0):
 
 def part(name, D, readers, family=True, weight=None):
     X, names, w0 = D.terms(readers)
+    w0 = start_of(names, w0)
     XF, fams = blocks(X, D.labels)
     lam, loss = choose(XF, D.y, D.prompt, w0, len(fams), weight=weight)
     g, w = fit_family(XF, D.y, w0, len(fams), lam, weight)
@@ -245,7 +266,8 @@ def main():
         i = args.index("--lp")
         lps.append(args[i + 1])
         del args[i : i + 2]
-    out_file, dirs = sys.argv[1], [a for a in args if a != "--style"]
+    votes = args.pop(args.index("--votes") + 1) if "--votes" in args else None
+    out_file, dirs = sys.argv[1], [a for a in args if a not in ("--style", "--votes")]
     D, V = Data.stack(dirs), Data.kirderf()
     ids = pd.read_csv(dirs[0] + "/fresh_truth.csv", dtype={"id": str}).id.tolist()
     weight = official_likeness(D, ids) if "--style" in sys.argv else None
@@ -256,6 +278,12 @@ def main():
     if lps:                                                 # kirderf's rows: a fit without his passages, if there is one beside the file
         add_lp(D, ids, lps)
         add_lp(V, pd.read_csv(S + "/fe_s3/fresh_truth.csv", dtype={"id": str}).id.tolist(), [re.sub(r"pred_full_\w+\.npz", "pred_nokird_plain.npz", s) for s in lps], "fresh")
+    if votes:
+        add_votes(D, ids, votes)
+        z = np.load(S + "/exp134i_z.npz")
+        assert (z["fresh__y"] == V.y).all()
+        V.LP["votes"] = z["fresh__z"].astype(np.float64)
+        V.extra.append("votes")
     added = [n for n in D.BICL if n not in old]
     readers = old + added
     bs = D.boots()
@@ -291,8 +319,14 @@ def main():
         s, _ = M.score(q, V.labels, V.LP, V.BICL)
         print(f"  {'family' if fam else 'global':7s} BA {V.ba(s):.4f}, inside {V.ba(s, inside=True):.4f}, NLL inside {V.nll(s, True):.4f} | all 18 {compare(V, hand, s, vb)} | inside {compare(V, hand, s, vb, True)}")
     parts = []
-    for name, rs in ([("all", readers)] if added else []) + [("full", old), ("small", list(FAST))]:
+    plan = ([("all", readers)] if added else []) + [("full", old), ("small", list(FAST))]
+    plan = [(n + ("+" if D.extra else ""), rs, True) for n, rs in plan] + ([(n, rs, False) for n, rs in plan] if D.extra else [])
+    extra = D.extra
+    for name, rs, more in plan:
+        D.extra = extra if more else []
+        gone = {k: D.LP.pop(k) for k in extra} if not more else {}
         q, (names, w0, g, w, fams) = part(name, D, rs, weight=weight)
+        D.LP.update(gone)
         parts.append(q)
         print(f"\n{name}: penalty {q['lam']:g}; term, hand-set, global | family weights " + " ".join(fams))
         for i, n in enumerate(names):

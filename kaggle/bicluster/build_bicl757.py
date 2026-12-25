@@ -533,7 +533,8 @@ P = bicl_distinct(bicl_family(learned_mix(bicl_mix(blend(LP)))))
 
 # twins (exp134): labelled answers of the public pool to prompts on a passage's subject vote for its author; the votes (log-odds from
 # twins_worker.py, index and model from our kernel ntl-twins-index) are added to the finished mix with weight b. Any problem keeps the mix.
-TWINS = '''def twins_vote(P, b, which):
+TWINS = '''def twins_scores(which):
+    """The votes of the test passages, [passages, 18], or None."""
     try:
         import glob
         import subprocess
@@ -556,13 +557,29 @@ TWINS = '''def twins_vote(P, b, which):
             subprocess.run(cmd + [which], check=True, timeout=2400)
         z = np.load(f"{work}/twins.npz", allow_pickle=False)
         assert z["ids"].astype(str).tolist() == test.id.astype(str).tolist() and z["labels"].astype(str).tolist() == list(LABELS)
-        assert z["z"].shape == P.shape and np.isfinite(z["z"]).all()
-        Q = rowsoftmax(np.log(np.maximum(P, 1e-15)) + b * z["z"].astype(np.float64))
-        log(f"topic twins at {b} ({which}):", int((Q.argmax(1) != P.argmax(1)).sum()), f"/ {len(P)} decisions change; closest prompt, median {np.median(z['closest']):.2f}")
-        return Q
+        assert z["z"].shape == (len(test), 18) and np.isfinite(z["z"]).all()
+        log(f"topic twins ({which}); closest prompt, median {np.median(z['closest']):.2f}")
+        return z["z"].astype(np.float64)
     except Exception as _e:  # noqa: BLE001
         log("TOPIC TWINS SKIPPED, the mix stays:", repr(_e)[:300])
+        return None
+
+
+def twins_vote(P, b, which):
+    v = twins_scores(which)
+    if v is None:
         return P
+    Q = rowsoftmax(np.log(np.maximum(P, 1e-15)) + b * v)
+    log(f"topic twins at {b}:", int((Q.argmax(1) != P.argmax(1)).sum()), f"/ {len(P)} decisions change")
+    return Q
+
+
+'''
+
+# the votes as a member of the learned mix (exp131 --votes) instead of an addition behind it
+VOTES_INSIDE = '''_votes = twins_scores(__WHICH__)
+if _votes is not None:
+    OWN["votes"] = _votes
 
 
 '''
@@ -879,9 +896,11 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         if encoder:     # {"from": "<training kernel>", "w": weight}
             assert ngram, "the encoder's code comes with the n-gram option"
             line = f"add_own({line}, 'mbert', {float(encoder.get('w', 0.0))})"
-        if twins:
+        inside = bool(twins and twins.get("inside"))                            # the learned mix holds the votes
+        assert not inside or (stack and ngram), "votes inside the learned mix come with `stack` and `ngram`"
+        if twins and not inside:
             line = f"twins_vote({line}, {float(twins['b'])}, {twins.get('which', 'trees')!r})"
-        mix = mix[:i] + (NGRAM + "\n\n" if ngram else "") + (f"own_encoder('mbert', {encoder['from']!r})\n\n\n" if encoder else "") + (TWINS if twins else "") + f"P = {line}\n" + mix[j:]
+        mix = mix[:i] + (NGRAM + "\n\n" if ngram else "") + (f"own_encoder('mbert', {encoder['from']!r})\n\n\n" if encoder else "") + (TWINS if twins else "") + (VOTES_INSIDE.replace("__WHICH__", repr(twins.get("which", "trees"))) if inside else "") + f"P = {line}\n" + mix[j:]
     swap(cells, inf, 'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n',
          'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n' + runner)
     old = cells[inf]["source"]

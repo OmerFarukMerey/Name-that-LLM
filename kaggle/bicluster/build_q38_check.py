@@ -48,7 +48,7 @@ mount = lambda owner, slug: next(p for p in (f"/kaggle/input/datasets/{owner}/{s
 wheels = os.path.dirname(os.path.dirname(os.path.dirname(sorted(glob.glob("/kaggle/input/**/name-that-llm-artifacts/qwen38-offline-linux/*.whl", recursive=True))[0])))
 spec = dict(name="bicl_q38", ckpt=ck, labels=labels, reference=mount("takasuh168", "qwen38-27b-nf4-name-that-llm"), shards=[f"{mount('nischaydnk', f'ntl-27b-nf4-shard{i}')}/model-{i:05d}-of-00004.safetensors" for i in range(1, 5)],
             wheels_assets=wheels, max_k=6, max_pass_len=448, temp=1.0,
-            variants=[dict(by_family=True, shown_only=True), dict(by_family=True, shown_only=True, max_k_shown=1)])            # one vendor per sequence; one passage per sequence
+            variants=[dict(by_family=True, shown_only=True), dict(by_family=True, shown_only=True, max_k_shown=1), dict(by_family=True, shown_only=True, most=4)])
 code = subprocess.run([sys.executable, "-u", "r27_context.py", "--query", "/kaggle/temp/check/q.csv", "--groups", "/kaggle/temp/check/g.npy", "--spec", json.dumps(spec), "--refs", "/kaggle/temp/check/refs.npz",
                        "--out", "/kaggle/working/t4.npz"], env=dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", TOKENIZERS_PARALLELISM="false")).returncode
 assert code == 0, code
@@ -62,7 +62,7 @@ for name, a, b, m in (("without labelled answers", r["without"], E["stack__plain
     a, b = a.astype(float), b.astype(float)
     say(f"{name}: {m.sum()} passages | accuracy T4 {(a[m].argmax(1) == t[m]).mean():.4f}, TPU {(b[m].argmax(1) == t[m]).mean():.4f} | balanced {ba(a, m):.4f} / {ba(b, m):.4f} | NLL {nll(a, m):.4f} / {nll(b, m):.4f} | "
         f"same decision {(a[m].argmax(1) == b[m].argmax(1)).mean():.4f} | mean difference of the true author's log-probability {np.abs(a[m][np.arange(m.sum()), t[m]] - b[m][np.arange(m.sum()), t[m]]).mean():.4f}")
-for k, name in enumerate(("one vendor per sequence", "one passage per sequence")):
+for k, name in enumerate(("one vendor per sequence", "one passage per sequence", "one vendor per sequence, four labelled answers at most")):
     m = r[f"v{k}__has"] & r["has"]
     s = r[f"v{k}__shown"].astype(float)
     say(f"{name}: {m.sum()} passages, {float(r[f'v{k}__seconds']):.0f} s | accuracy {(s[m].argmax(1) == t[m]).mean():.4f} against {(r['shown'][m].argmax(1) == t[m]).mean():.4f} by prompt group and {(r['without'][m].argmax(1) == t[m]).mean():.4f} without | "

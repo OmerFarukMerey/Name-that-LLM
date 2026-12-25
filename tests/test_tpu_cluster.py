@@ -331,3 +331,31 @@ def test_second_reading_on_the_t4_equals_the_trainer(tmp_path, monkeypatch):
     mix = 0.6 * first["plain"] + 0.4 * want
     mix = mix - np.log(np.exp(mix).sum(1, keepdims=True))
     assert np.abs(half["plain"] - mix)[has].max() < 6e-4 and np.abs(half["plain"] - first["plain"])[~has].max() < 4e-4
+
+
+def test_panel_loss(tmp_path):
+    """exp147: a share of the loss runs over the models that answered the passage's prompt. At 0 it is the plain loss, at 1 the one with
+    the mask, in between their mix; nothing is learned about the models that are shut out when only the panel counts."""
+    spec, texts, groups, meta, toks = _make(tmp_path, "mistral")
+    cfg = meta["cfg"]
+    mesh, arch, base, train = _jax(spec, meta)
+    packer, rng = C.Packer(cfg, 2, 96, 16), np.random.default_rng(0)
+    y = rng.integers(4, 17, len(toks))                                        # nobody here is by the models 0 to 3 and 17
+    there = rng.random((len(toks), 18)) < 0.4
+    there[:, [0, 1, 2, 3, 17]] = False
+    there[np.arange(len(toks)), y] = True
+    rows = next(packer.batches([[0, 1, 2], [3, 4], [5]], [len(t) for t in toks]))
+    b, which = packer.build(rows, toks, y, None, lambda c: ~there[[i if i >= 0 else ~i for i in c]])
+    assert (b["no"][: len(which)] == ~there[which]).all() and not b["no"][len(which):].any()
+    free = dict(b, no=np.zeros_like(b["no"]))
+    hp = dict(dropout=0.0, smoothing=0.05, center_w=0.5, wd=0.0, clip=1e9)
+    loss, heads = {}, {}
+    with jax.set_mesh(mesh):
+        for name, h, batch in (("plain", hp, free), ("mask", hp, b), ("0", dict(hp, panel=0.0), b), ("1", dict(hp, panel=1.0), b), ("0.5", dict(hp, panel=0.5), b)):
+            step, _ = C.make_steps(arch, mesh, cfg["alpha"] / cfg["r"], cfg["block_scale"], True, h, jnp.float32)
+            state, aux = step(C.init_state(jax.tree.map(lambda x: x + 0.0, train)), base, batch, jax.random.PRNGKey(0), 0.0, 1.0, 1.0)
+            loss[name], heads[name] = float(aux["loss"]), np.asarray(state["m"]["heads"]["pb"])
+    assert np.isclose(loss["0"], loss["plain"], atol=1e-5) and np.isclose(loss["1"], loss["mask"], atol=1e-5)
+    assert np.isclose(loss["0.5"], (loss["plain"] + loss["mask"]) / 2, atol=1e-5) and abs(loss["plain"] - loss["mask"]) > 0.1
+    never = ~there[which].any(0)                                              # a model that is in no panel of the batch
+    assert never.any() and np.abs(heads["1"][never]).max() < 1e-9 and np.abs(heads["plain"][never]).min() > 1e-6

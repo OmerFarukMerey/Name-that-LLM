@@ -586,19 +586,26 @@ def excluded(cluster, model, group, copies, classes=18):
 
 # ------------------------------------------------------------------------------------------------------------ training
 def make_steps(arch, mesh, scale, block_scale, bessel, hp, dtype=bf16, forward=forward, heads_out=heads_out):
-    """hp: dropout, smoothing, center_w, wd, clip, ema -> (train_step, eval_step), jitted. (tpu_hybrid.py brings its own forward.)"""
+    """hp: dropout, smoothing, center_w, wd, clip, ema, panel -> (train_step, eval_step), jitted. (tpu_hybrid.py brings its own forward.)
+
+    batch["no"] shuts classes out of a passage's softmax. panel (exp147): the share of the loss that does so, the rest compares with all
+    18 models; without it the mask holds for the whole loss."""
+    panel = hp.get("panel")
 
     def loss_fn(train, base, batch, rng):
         Z = forward(base, train, batch, arch, scale, block_scale, dtype)
         lp, lc = heads_out(train, Z, batch, bessel, hp["dropout"], rng)
         y, w = jnp.maximum(batch["y"], 0), batch["w"]
 
-        no = batch["no"]                                    # classes the sampling of the cluster ruled out
-
-        def ce(l):
+        def shut(l, no):
             l = jax.nn.log_softmax(jnp.where(no, -1e9, l), -1)
             even = jnp.where(no, 0.0, l).sum(-1) / jnp.maximum((~no).sum(-1), 1)
             return -((1 - hp["smoothing"]) * jnp.take_along_axis(l, y[:, None], 1)[:, 0] + hp["smoothing"] * even)
+
+        def ce(l):
+            if panel is None:
+                return shut(l, batch["no"])
+            return (1 - panel) * shut(l, jnp.zeros_like(batch["no"])) + panel * shut(l, batch["no"])
 
         many = (batch["size"] >= 2).astype(jnp.float32)
         den = jnp.maximum(w.sum(), 1e-6)

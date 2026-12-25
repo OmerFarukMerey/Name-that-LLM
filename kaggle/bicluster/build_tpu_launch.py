@@ -34,7 +34,8 @@ SHOWN = dict(show_p=0.5, show_min=0.15, show_most=4, eval_refs="eval_refs.npz", 
              sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "exam", "pairs", "stack"], soup=["fresh", "exam", "stack"]), eval_at=[0.5],
              # about half a pass of new passages each: a little more per step than ARGS has for three passes; `soup`, the average with the published weights, is exported too
              lr=5e-5, head_lr=1.5e-4, close_lr=3e-5, close_head_lr=1e-4, lr2=1.5e-5, head_lr2=6e-5)
-SESSIONS = {"b": [["mistral", dict(SHOWN, share=1.0)], ["gemma", dict(SHOWN, share=1.25)], ["qwen32", dict(SHOWN, share=1.3)], ["phi4", dict(SHOWN, share=0.7)]],
+SESSIONS = {"a": [["q38c", dict(share=1.0, eval_at=[0.5])], ["qwen32", dict(share=0.001, eval_at=[0.5])]],
+            "b": [["mistral", dict(SHOWN, share=1.0)], ["gemma", dict(SHOWN, share=1.25)], ["qwen32", dict(SHOWN, share=1.3)], ["phi4", dict(SHOWN, share=0.7)]],
             # the readers that read 900 (Phi-4, Qwen3-14B) and 500 (Mistral) tokens per second on two T4s, longer each: labelled answers multiply the tokens
             "on": [["q38d", dict(share=1.0, eval_at=[0.5])], ["phi4", dict(SHOWN, share=0.001)]],
             "fast": [["phi4", dict(SHOWN, share=1.0)], ["q14", dict(SHOWN, share=1.0)], ["mistral", dict(SHOWN, share=1.15)]]}
@@ -145,10 +146,11 @@ def build_launcher(name, dry, earlier=()):
     print("launcher", name, "dry" if dry else "TPU", len(data), "datasets", len(models), "models;", json.loads(files["stamp.json"]))
 
 
-def upload(where, note):
+def upload(where, note, tries=5, patience=200):
     """A new version of the private code dataset; the folder is copied so that its metadata can name the target. Done only when the
-    archive, which is what a launcher downloads, is served and holds these very files: on 12-25 a version was listed as ready, its
-    files too, but its archive stayed a 404 and the launcher would have run its old embedded copy."""
+    archive, which is what a launcher downloads, is served and holds these very files: twice on 12-25 a version was listed as ready, its
+    files too, but its archive stayed a 404 for good. Good versions are served after 30 to 130 seconds; after `patience` the files go up
+    again as the next version."""
     import shutil
     import tempfile
     import time
@@ -156,31 +158,38 @@ def upload(where, note):
 
     name = {"dev": "ntl-tpu-code-dev", "live": "ntl-tpu-code"}[where]
     tools = HERE.parents[0] / "tools"
-    kgl = lambda *a: subprocess.run([sys.executable, "kgl.py", "datasets", *a], cwd=tools, capture_output=True, text=True)
-    with tempfile.TemporaryDirectory() as t:
-        for f in CODE.iterdir():
-            shutil.copy(f, t)
-        (Path(t) / "dataset-metadata.json").write_text(json.dumps(dict(title=name, id=f"{OWNER}/{name}", licenses=[dict(name="other")])), encoding="utf-8")
-        there = "ready" in kgl("status", f"{OWNER}/{name}").stdout
-        r = kgl("version", "-p", t, "-m", note) if there else kgl("create", "-p", t)
-        print(where, name, "new version" if there else "created (private)", (r.stdout + r.stderr).strip().splitlines()[-1][:200], flush=True)
-    t0 = time.time()
-    while time.time() - t0 < 900:
-        time.sleep(30)
+
+    def kgl(*a):
+        try:
+            return subprocess.run([sys.executable, "kgl.py", "datasets", *a], cwd=tools, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(a, 1, "", "Error: no answer")
+
+    want = {f.name: f.read_bytes() for f in CODE.iterdir() if f.name != "dataset-metadata.json"}
+    for attempt in range(tries):
         with tempfile.TemporaryDirectory() as t:
-            r = kgl("download", f"{OWNER}/{name}", "-p", t)
-            z = Path(t) / f"{name}.zip"
-            if not z.is_file():
-                print(f"  {time.time() - t0:.0f} s: no archive yet:", next((l for l in (r.stdout + r.stderr).splitlines() if "Error" in l), "")[:120], flush=True)
-                continue
-            with zipfile.ZipFile(z) as a:
-                got = {i: a.read(i) for i in a.namelist()}
-        want = {f.name: f.read_bytes() for f in CODE.iterdir() if f.name != "dataset-metadata.json"}
-        wrong = sorted(k for k in want if got.get(k) != want[k]) + sorted(set(got) - set(want))
-        print(f"  {time.time() - t0:.0f} s: archive served, {len(got)} files,", "ALL EQUAL to the local folder" if not wrong else f"DIFFERENT: {wrong}", flush=True)
-        if not wrong:
-            return True
-    print("  THE ARCHIVE IS NOT SERVED: upload again", flush=True)
+            for f in CODE.iterdir():
+                shutil.copy(f, t)
+            (Path(t) / "dataset-metadata.json").write_text(json.dumps(dict(title=name, id=f"{OWNER}/{name}", licenses=[dict(name="other")])), encoding="utf-8")
+            there = "ready" in kgl("status", f"{OWNER}/{name}").stdout
+            r = kgl("version", "-p", t, "-m", note) if there else kgl("create", "-p", t)
+            print(where, name, "new version" if there else "created (private)", ((r.stdout + r.stderr).strip().splitlines() or ["no answer"])[-1][:200], flush=True)
+        t0 = time.time()
+        while time.time() - t0 < patience:
+            time.sleep(20)
+            with tempfile.TemporaryDirectory() as t:
+                r = kgl("download", f"{OWNER}/{name}", "-p", t)
+                z = Path(t) / f"{name}.zip"
+                if not z.is_file():
+                    continue
+                with zipfile.ZipFile(z) as a:
+                    got = {i: a.read(i) for i in a.namelist()}
+            wrong = sorted(k for k in want if got.get(k) != want[k]) + sorted(set(got) - set(want))
+            print(f"  {time.time() - t0:.0f} s: archive served, {len(got)} files,", "ALL EQUAL to the local folder" if not wrong else f"DIFFERENT: {wrong}", flush=True)
+            if not wrong:
+                return True
+        print(f"  the archive of this version is not served after {patience} s: once more", flush=True)
+    print("  THE ARCHIVE IS NOT SERVED", flush=True)
     return False
 
 
@@ -188,7 +197,7 @@ if __name__ == "__main__":
     if sys.argv[1] == "code":
         build_code(SESSIONS.get(sys.argv[2]) or json.loads(sys.argv[2]))
     elif sys.argv[1] == "upload":
-        upload(sys.argv[2], sys.argv[3])
+        sys.exit(0 if upload(sys.argv[2], sys.argv[3]) else 1)
     else:
         (HERE / sys.argv[2] / "check").mkdir(parents=True, exist_ok=True)
         build_launcher(sys.argv[2], "--dry" in sys.argv, sys.argv[sys.argv.index("--after") + 1].split(",") if "--after" in sys.argv else ())

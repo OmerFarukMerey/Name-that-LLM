@@ -342,6 +342,12 @@ def batch_stream(data, passes, copies_of=None):
     prompt, copies = repeats(rows + rows2, model)
     distinct = bool(A.get("distinct"))
     rules = None if distinct else lambda c: C.excluded(c, model, prompt, copies)
+    if A.get("panel"):          # exp147: a share of the loss compares a passage only with the models that answered its prompt too
+        assert distinct
+        there = np.zeros((int(prompt.max()) + 1, 18), bool)
+        there[prompt, model] = True
+        rules = lambda c: ~there[prompt[[i if i >= 0 else ~i for i in c]]]
+        log(f"panel loss at {A['panel']}: models with an answer per passage's prompt", np.quantile(there[prompt].sum(1), [0.1, 0.25, 0.5, 0.75, 0.9]).tolist())
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
     show = bool(A.get("show_p") and data.get("show"))
     if show:
@@ -402,7 +408,7 @@ BESSEL, SCALE = bool(CFG.get("bessel_center")), CFG["alpha"] / CFG["r"]
 PACK = M.Packer(CFG, A["rows"], A["length"], A["slots"])
 _all = ["train8", "fresh", "exam", "pairs", "stack", "official"]
 SETS = dict(dict(init=_all, mid=["fresh", "exam"], stage1=_all[:4] + ["official"], close=["fresh", "official"], final=_all, all=_all[:5], soup=_all[:5]), **A.get("sets", {}))
-HP = dict(dropout=A["dropout"], smoothing=A["smoothing"], center_w=0.5, wd=A["wd"], clip=1.0)
+HP = dict(dropout=A["dropout"], smoothing=A["smoothing"], center_w=0.5, wd=A["wd"], clip=1.0, **({"panel": float(A["panel"])} if A.get("panel") else {}))
 dtype = jax.numpy.float32 if A.get("cpu_test") else C.bf16
 
 

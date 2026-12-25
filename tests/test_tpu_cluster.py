@@ -285,3 +285,39 @@ def test_predict_shown_looks_up_the_family():
     assert has.tolist() == [True, True, True, False]                                # the last one's only reference is of another family
     a = next(c for c in got if 0 in c)
     assert a[:2] == [0, 1] and [ref_y[~i - 4] for i in a[2:]] == [0, 1, 2, 0]           # prompt 0's three siblings, then prompt 1's
+
+
+def test_second_reading_on_the_t4_equals_the_trainer(tmp_path, monkeypatch):
+    """bicl_reader.predict(refs=...) reads what tpu_cluster.predict_shown reads; the two readings are weighted; without references, or with
+    a checkpoint that knows no tags, nothing changes."""
+    spec, texts, groups, meta, toks = _make(tmp_path, "mistral")
+    cfg, n = meta["cfg"], len(texts)
+    T._float32(monkeypatch)
+    quiet = lambda *a: None
+    first = bicl_reader.predict(spec, texts, groups, quiet)
+    rng = np.random.default_rng(3)
+    ref_text = [" ".join(f"w{i}" for i in rng.integers(0, 60, rng.integers(4, 12))) for _ in range(40)]
+    ref_y, guess = rng.integers(0, 6, 40), rng.integers(0, 6, n)
+    lists = [[(int(k // 5), int(r)) for k, r in enumerate(rng.permutation(40)[:15])] if groups[i] % 3 else [] for i in range(n)]
+    refs = dict(lists=lists, text=ref_text, label=[meta["labels"][c] for c in ref_y], guess=[meta["labels"][c] for c in guess])
+    same = bicl_reader.predict(spec, texts, groups, quiet, refs=refs)                # the published checkpoint has no tags
+    assert np.array_equal(first["plain"], same["plain"]) and np.array_equal(first["cent"], same["cent"])
+    cfg["label_ids"] = [[20 + c, 40 - c] for c in range(18)]
+    json.dump(meta, open(os.path.join(spec["ckpt"], "meta.json"), "w"))
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(spec["path"])
+    ref_toks = [tok(t, add_special_tokens=False).input_ids[: cfg["max_pass_len"]] for t in ref_text]
+    mesh, arch, base, train = _jax(spec, meta)
+    with jax.set_mesh(mesh):
+        _, ev = C.make_steps(arch, mesh, cfg["alpha"] / cfg["r"], cfg["block_scale"], True, dict(dropout=0.0, smoothing=0.05, center_w=0.5, wd=0.0, clip=1.0), jnp.float32)
+        want, has = C.predict_shown(ev, train, base, C.Packer(cfg, 2, 160, 24), toks, groups, lists, ref_toks, ref_y, guess, np.arange(18), most=4)
+    assert 0.4 < has.mean() < 1
+    only = bicl_reader.predict(dict(spec, shown_only=True, shown_tokens=160), texts, groups, quiet, refs=refs)
+    assert np.abs(only["plain"] - want)[has].max() < 4e-4 and only["multi"][has].all() and len(only["plain"]) == n
+    alone = np.array([(groups == g).sum() for g in groups]) == 1
+    assert np.abs(only["plain"] - first["plain"])[~has & alone].max(initial=0) < 4e-4                     # untouched passages
+    half = bicl_reader.predict(dict(spec, shown_w=0.4, shown_tokens=160), texts, groups, quiet, refs=refs)
+    mix = 0.6 * first["plain"] + 0.4 * want
+    mix = mix - np.log(np.exp(mix).sum(1, keepdims=True))
+    assert np.abs(half["plain"] - mix)[has].max() < 6e-4 and np.abs(half["plain"] - first["plain"])[~has].max() < 4e-4

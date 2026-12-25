@@ -85,6 +85,35 @@ def make_clusters(groups, n_tok, max_k=4, max_tokens=1900, overhead=12):
     return out
 
 
+def family(label):
+    """Kimi and Qwen join GLM, their usual confusion (as in tpu_run.py)."""
+    f = label.split("-")[0]
+    return "glm" if f in ("kimi", "qwen3.8") else f
+
+
+def with_labelled(groups, n_tok, refs, n_ref, cfg, max_k=4, most=4, length=1408):
+    """exp141, the choice of tpu_cluster.predict_shown: per cluster of passages the labelled answers to near-twin prompts that join it.
+    refs: dict(lists: per passage [(rank of the prompt, number of an answer)], label: author per answer, guess: author per passage as read
+    so far). -> [(passages, answers)], clusters without any answer left out."""
+    over, tag = max(len(o) for o in cfg["open_ids_list"]) + len(cfg["close_ids"]), max(len(t) for t in cfg["label_ids"])
+    out = []
+    for c in make_clusters(groups, n_tok, max_k, length // 2, over):
+        fams, seen, got = {family(refs["guess"][i]) for i in c}, set(), []
+        room = length - len(cfg["header_ids"]) - sum(n_tok[i] + over for i in c)
+        for rank, r in sorted((x for i in c for x in refs["lists"][i]), key=lambda x: x[0]):
+            if len(got) >= min(most, len(cfg["open_ids_list"]) - len(c)):
+                break
+            key, need = (rank, refs["label"][r]), n_ref[r] + over + tag
+            if r in seen or key in seen or family(refs["label"][r]) not in fams or room < need:
+                continue
+            seen.update((r, key))
+            got.append(r)
+            room -= need
+        if got:
+            out.append((c, got))
+    return out
+
+
 def build_cluster(cfg, tok_ids):
     """Token ids of one cluster and, per passage, (first passage token, end, eos index)."""
     ids = list(cfg["header_ids"])
@@ -435,12 +464,14 @@ class Reader:
         return (torch.cat(eos + mean, -1) * scale).numpy(), L
 
 
-def predict(spec, texts, groups, log=print, model=None, known=None):
+def predict(spec, texts, groups, log=print, model=None, known=None, refs=None):
     """Log-probabilities of one reader for every text: dict(plain (N, 18), cent (N, 18), multi (N,) bool, seconds).
 
     model: a base that is loaded already, with this checkpoint's LoRA on it (several readings of one load).
     known: per text its author's number in spec["labels"], or -1: a checkpoint trained with labelled answers (meta.json has label_ids,
-    exp141) reads such a text with the author's tag behind it. They come last in their group, as in the training."""
+    exp141) reads such a text with the author's tag behind it. They come last in their group, as in the training.
+    refs: dict(lists, text, label, guess), see with_labelled: such a checkpoint reads the passages that have labelled answers a second time
+    beside them; spec: shown_w, the weight of that reading (1), shown_only, no first reading for them, most, max_k_shown, shown_tokens."""
     from transformers import AutoTokenizer
 
     t0 = time.time()
@@ -459,6 +490,22 @@ def predict(spec, texts, groups, log=print, model=None, known=None):
     # more than Phi-4 in fp16 leaves free: packs and clusters stay at 1,280 tokens, and a pack that still runs out of
     # memory is read in halves.
     clusters = make_clusters(groups, n_tok, spec.get("max_k", 4), spec.get("max_cluster_tokens", 1280))
+    again = {}                      # passage -> its entry in the second reading
+    if refs is not None and cfg.get("label_ids"):
+        ref_enc = [tok(t, add_special_tokens=False).input_ids[: cfg["max_pass_len"]] for t in refs["text"]]
+        tags = dict(zip(meta["labels"], cfg["label_ids"]))
+        second = with_labelled(groups, n_tok, refs, [len(e) for e in ref_enc], cfg, int(spec.get("max_k_shown", 4)), int(spec.get("most", 4)),
+                               int(spec.get("shown_tokens", 1408 if spec.get("quant_4bit") else 1280)))      # a pack of 1,280 tokens is what Phi-4 in fp16 has room for
+        if spec.get("shown_only"):
+            done = {i for c, _ in second for i in c}
+            clusters = [c for c in ([i for i in c if i not in done] for c in clusters) if c]
+        for c, got in second:
+            first = len(enc)
+            again.update({i: first + k for k, i in enumerate(c)})
+            enc += [enc[i] for i in c] + [ref_enc[r] + list(tags[refs["label"][r]]) for r in got]
+            clusters.append(list(range(first, len(enc))))
+        n_tok = [len(e) for e in enc]
+        log(f"  bicl {spec['name']}: {len(again)} of {len(texts)} passages are read beside labelled answers, {sum(len(g) for _, g in second) / max(1, len(second)):.1f} per cluster")
     if spec.get("reverse"):         # a second reading with the passages of every cluster in the opposite order
         clusters = [cl[::-1] for cl in clusters]
     lengths = [len(cfg["header_ids"]) + sum(n_tok[i] + len(cfg["open_ids_list"][0]) + len(cfg["close_ids"]) for i in cl)
@@ -487,7 +534,7 @@ def predict(spec, texts, groups, log=print, model=None, known=None):
     log(f"  bicl {spec['name']}: {n} LoRA pairs merged, {len(clusters)} clusters in {len(packs)} packs, "
         f"{sum(lengths)} tokens, load {time.time() - t0:.0f} s")
     reader = Reader(model, cfg, heads, window=spec.get("window"), cross=spec.get("cross"), content=bool(spec.get("content")))
-    Z = np.zeros((len(texts), heads["plain.weight"].shape[1]), np.float32)
+    Z = np.zeros((len(enc), heads["plain.weight"].shape[1]), np.float32)
     t1, stat = time.time(), dict(tok=0, halved=0, packs=0)
     workers = int(spec.get("workers", 2)) if reader.gates else 1
 
@@ -534,7 +581,7 @@ def predict(spec, texts, groups, log=print, model=None, known=None):
     T = float(spec.get("temp", 1.0))
     plain = lsm((Z @ Wp.T + bp) / T)
     Zc = np.zeros_like(Z)
-    multi = np.zeros(len(texts), bool)
+    multi = np.zeros(len(enc), bool)
     for cl in clusters:
         if len(cl) >= 2:
             d = Z[cl] - Z[cl].mean(0, keepdims=True)
@@ -543,6 +590,10 @@ def predict(spec, texts, groups, log=print, model=None, known=None):
             Zc[cl] = d
             multi[cl] = True
     cent = lsm((Zc @ Wc.T + bc) / T)
+    if again:                       # the second reading joins the first one (or stands in for it)
+        i, j, w = np.array(list(again)), np.array(list(again.values())), 1.0 if spec.get("shown_only") else float(spec.get("shown_w", 1.0))
+        plain[i], cent[i], multi[i] = lsm((1 - w) * plain[i] + w * plain[j]), lsm((1 - w) * cent[i] + w * cent[j]), multi[i] | (w > 0) & multi[j]
+    plain, cent, multi = plain[: len(texts)], cent[: len(texts)], multi[: len(texts)]
     peak = [round(torch.cuda.max_memory_allocated(i) / 2**30, 2) for i in range(torch.cuda.device_count())]
     log(f"  bicl {spec['name']}: {len(texts)} texts, {int(multi.sum())} in clusters of 2+, {stat['tok']} tokens at "
         f"{stat['tok'] / max(time.time() - t1, 1e-6):.0f} tok/s, {time.time() - t0:.0f} s, peak GPU GiB {peak}")

@@ -96,12 +96,14 @@ def test_groups(prompt, seed):
     return out
 
 
-REFS = {}
+REFS, NEAR_OFFICIAL = {}, {}
 
 
-def look_up(pool, toks, y, tr):
+def look_up(pool, toks, y, tr, key):
     """exp135: for every judged passage the pool's answers to the prompts closest to its subject (build_tpu_data.py), as
-    {set: (per passage [(rank of the prompt, number)], tokens, classes)}; the closest prompt comes first."""
+    {set: (per passage [(rank of the prompt, number)], tokens, classes)}; the closest prompt comes first.
+    NEAR_OFFICIAL (exp148): per official prompt the groups of the pool that its passages found, the most often found first: official
+    passages are trained beside labelled answers too, as the hidden ones are read."""
     if not (A.get("eval_refs") and os.path.isfile(A["eval_refs"]) and A.get("show_p")):
         return
     h = hash64(pool.text)
@@ -117,6 +119,14 @@ def look_up(pool, toks, y, tr):
                 lists[i].append((int(r), int(j)))
             REFS[name] = ([sorted(v) for v in lists], [toks[i] for i in use], y[use])
             log(f"labelled twins for {name}: {ok.mean():.3f} of {len(q)} found in the pool, {np.mean([len(v) for v in lists]):.1f} answers per passage")
+            if name == "official" and A.get("show_official", True):
+                near = z[f"{name}__close"][ok] if f"{name}__close" in z.files and z[f"{name}__close"].any() else np.ones(ok.sum())
+                f = pd.DataFrame(dict(q=q[ok], group=np.unique(key, return_inverse=True)[1][at[ok]], worth=1 / (1.0 + rank[ok]), near=near))
+                f = f[f.near >= A.get("show_min", 0.0)].drop_duplicates(["q", "group"])
+                f["prompt"] = tr.prompt_id.astype(str).to_numpy()[f.q]
+                for p, d in f.groupby("prompt"):
+                    NEAR_OFFICIAL["T:" + p] = [int(g) for g in d.groupby("group").worth.sum().sort_values(ascending=False).index[:10]]
+                log(f"official prompts with pool prompts on their subject: {len(NEAR_OFFICIAL)} of {tr.prompt_id.nunique()}, {np.mean([len(v) for v in NEAR_OFFICIAL.values()]) if NEAR_OFFICIAL else 0:.1f} each")
 
 
 def load_data(labels, tok, max_len):
@@ -192,7 +202,7 @@ def load_data(labels, tok, max_len):
     data = dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key), source=pd.factorize(pool.source_dataset)[0])
     if A.get("show_p"):                                      # labelled twins may be more distant: the reader learns when they are of little use
         data["show"] = near_groups(key, A.get("show_min"))
-    look_up(pool, toks, y, tr)
+    look_up(pool, toks, y, tr, key)
     if style is not None and A.get("close_passages"):       # the late stage: prompts by how official their passages look
         v = pd.Series(f * likeness(style, y, A["close_power"], 0.02, 20.0)).groupby(key).transform("mean").to_numpy()
         lo, hi = 0.0, 1e3
@@ -328,8 +338,9 @@ def repeats(rows, model):
     return prompt, copies
 
 
-def batch_stream(data, passes, copies_of=None):
-    """Batches over `data` for a number of passes; copies_of: (data2, n) mixes n passes of a second set into each pass."""
+def batch_stream(data, passes, copies_of=None, bank=None):
+    """Batches over `data` for a number of passes; copies_of: (data2, n) mixes n passes of a second set into each pass. bank: the pool,
+    for the labelled answers that stand beside `data` when that is the official set (they are read, not learned from)."""
     toks, y, w, model, rows = list(data["toks"]), data["y"], data["w"], data["y"], groups_of(data["key"])
     rows2 = []
     if copies_of is not None:
@@ -338,8 +349,15 @@ def batch_stream(data, passes, copies_of=None):
         toks += list(d2["toks"])
         y, w = np.concatenate([y, d2["y"]]), np.concatenate([w, np.ones(len(d2["y"]), np.float32)])
         model = y
+    rows3, pool_at = [], 0 if A.get("show_p") and data.get("show") else None        # where the pool's groups start among all groups
+    if A.get("show_p") and pool_at is None and bank is not None and NEAR_OFFICIAL:
+        rows3, pool_at = groups_of(bank["key"], len(toks)), len(rows) + len(rows2)
+        toks += list(bank["toks"])
+        y, w = np.concatenate([y, bank["y"]]), np.concatenate([w, np.zeros(len(bank["y"]), np.float32)])
+        model = y
+    every = rows + rows2 + rows3
     n_tok = [len(t) for t in toks]
-    prompt, copies = repeats(rows + rows2, model)
+    prompt, copies = repeats(every, model)
     distinct = bool(A.get("distinct"))
     rules = None if distinct else lambda c: C.excluded(c, model, prompt, copies)
     if A.get("panel"):          # exp147: a share of the loss compares a passage only with the models that answered its prompt too
@@ -349,10 +367,14 @@ def batch_stream(data, passes, copies_of=None):
         rules = lambda c: ~there[prompt[[i if i >= 0 else ~i for i in c]]]
         log(f"panel loss at {A['panel']}: models with an answer per passage's prompt", np.quantile(there[prompt].sum(1), [0.1, 0.25, 0.5, 0.75, 0.9]).tolist())
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
-    show = bool(A.get("show_p") and data.get("show"))
+    show = pool_at is not None
     if show:
-        near_all = list(data["show"]) + [[]] * len(rows2)
-        source = np.concatenate([data["source"], np.full(len(toks) - len(data["source"]), -1)])
+        found = lambda d: [[pool_at + t for t in NEAR_OFFICIAL.get(str(d["key"][g[0]]), [])] for g in groups_of(d["key"])]
+        near_all = (list(data["show"]) if data.get("show") else found(data)) + (found(d2) if rows2 else []) + [[]] * len(rows3)
+        nowhere = lambda n: np.full(n, -1)
+        source = np.concatenate([data["source"] if "source" in data else nowhere(len(data["toks"])), nowhere(len(d2["toks"]) if rows2 else 0), bank["source"] if rows3 else nowhere(0)])
+        assert len(near_all) == len(every) and len(source) == len(toks)
+    told = False
     for _ in range(passes):
         now = np.flatnonzero(RNG.random(len(rows)) < chance)
         cl = C.training_clusters(RNG, [rows[i] for i in now], model, n_tok, PACK, impostor=A["impostor"], n_all=len(data["toks"]),
@@ -364,7 +386,12 @@ def batch_stream(data, passes, copies_of=None):
             part_ = cl[k:k + 600]
             if show:
                 home = [max(h, key=h.count) for h in ([int(prompt[i]) for i in c] for c in part_)]
-                part_ = M.show_twins(RNG, part_, home, near_all, rows, model, FAMILY, source, n_tok, PACK, A["show_p"], A.get("show_most", 7))
+                part_ = M.show_twins(RNG, part_, home, near_all, every, model, FAMILY, source, n_tok, PACK, A["show_p"], A.get("show_most", 7))
+                if not told:
+                    o = np.array([len(data["toks"]) <= min(i for i in c if i >= 0) if data.get("show") else True for c in part_])
+                    s = np.array([min(c) < 0 for c in part_])
+                    log(f"labelled answers stand beside {s.mean():.2f} of the clusters, {s[o].mean() if o.any() else 0:.2f} of the official ones ({int(o.sum())} in this window)")
+                    told = True
             for r in PACK.batches(part_, n_tok):
                 b, which = PACK.build(r, toks, y, w, rules)
                 yield b, int((b["seg"] > 0).sum())
@@ -494,8 +521,10 @@ with jax.set_mesh(MESH):
         state = C.init_state(s_["p"])
         del s_, probe
         per_pass = steps_of(float(POOL["keep"].sum()) + A["official_copies"] * len(LEARN["toks"]))
-        steps2 = int(steps_of(A["stage2_passes"] * len(LEARN["toks"])))
-        steps3 = int(steps_of(A["stage2_passes"] * len(OFFICIAL["toks"]))) if HELD else 0
+        # the labelled answers beside half of the official clusters take room: the number of passes over the official passages stays
+        beside = 1 + A["show_p"] * (A.get("show_most", 7) + 2) / 2 / 3.0 if A.get("show_p") and NEAR_OFFICIAL else 1.0
+        steps2 = int(beside * steps_of(A["stage2_passes"] * len(LEARN["toks"])))
+        steps3 = int(beside * steps_of(A["stage2_passes"] * len(OFFICIAL["toks"]))) if HELD else 0
         close = int(steps_of(float(CLOSE["keep"].sum()))) if CLOSE else 0
         # a reading with labelled twins costs about 1.2 of the three readings without (27B reader), 2.5 of the one reading (cluster readers)
         read = lambda tag: 1.05 * per_row * (size(tag) + (1.2 if HYBRID else 2.5) * sum(len(EVALS[n][0]) for n in A.get("shown_sets", {}).get(tag, []) if n in REFS and n in EVALS))
@@ -528,14 +557,14 @@ with jax.set_mesh(MESH):
             checkpoint("close", state["e"])
         before = jax.device_get(state["e"]) if HELD else None
         if steps2 > 0:
-            state, d2, key = run_stage("stage2", again(state["e"]), STEP, batch_stream(whole(LEARN), 1 + int(np.ceil(A["stage2_passes"]))), steps2, after2 + read("final"),
+            state, d2, key = run_stage("stage2", again(state["e"]), STEP, batch_stream(whole(LEARN), 2 + int(np.ceil(A["stage2_passes"])), bank=POOL), steps2, after2 + read("final"),
                                        A["lr2"], A["head_lr2"], max(1, steps2 // 10), 0.1, 0.98, key)
             evaluate("final", state["e"], SETS["final"])
             checkpoint("final", state["e"])
         if HELD and steps3 > 0:                              # the same last stage once more, now with the held-out fold
             back = jax.tree.map(lambda x, like: jax.device_put(np.asarray(x), like.sharding), before, state["e"])
             del state
-            state, d3, key = run_stage("all", again(back), STEP, batch_stream(whole(OFFICIAL), 1 + int(np.ceil(A["stage2_passes"]))), steps3, after3 + read("all"),
+            state, d3, key = run_stage("all", again(back), STEP, batch_stream(whole(OFFICIAL), 2 + int(np.ceil(A["stage2_passes"])), bank=POOL), steps3, after3 + read("all"),
                                        A["lr2"], A["head_lr2"], max(1, steps3 // 10), 0.1, 0.98, key)
             evaluate("all", state["e"], SETS["all"])
             checkpoint("all", state["e"])

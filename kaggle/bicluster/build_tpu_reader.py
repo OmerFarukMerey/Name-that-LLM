@@ -2,7 +2,7 @@
 
     PYTHONPATH=src:kaggle/nlm:kaggle/bicluster python kaggle/bicluster/build_tpu_reader.py mistral[+qwen32+q14] [suffix] ['<json overrides>']
 
-Several readers are trained one after another in one session, each in its own process with an equal part of the time that is
+Several readers are trained one after another in one session, each in its own process with its share ("shares", else equal parts) of the time that is
 left (a TPU session waits about a day in the queue and only one may wait). Private kernel; Internet on for the pinned JAX stack (the versions of a public 31B LoRA trainer that runs on this machine).
 """
 import json
@@ -134,7 +134,7 @@ assert c.returncode == 0, "the environment could not be installed"
 env = dict(os.environ, PYTHONUNBUFFERED="1", XLA_FLAGS=(os.environ.get("XLA_FLAGS", "") + " --xla_llvm_disable_expensive_passes=true").strip())
 for j, args in enumerate(runs):
     now = time.time()
-    budget = (END - now) / (len(runs) - j)                # an equal part of what is left
+    budget = (END - now) * args.get("share", 1.0) / sum(r.get("share", 1.0) for r in runs[j:])      # its part of what is left; a reader that fails leaves its time to the next
     if budget < args.get("least_s", 3600):
         say("skipping", args["tag"], f"only {budget:.0f} s left")
         continue
@@ -160,7 +160,8 @@ for r, _, fs in os.walk("/kaggle/working"):
 def build(tag, suffix="", **over):
     tags = tag.split("+")
     name = f"ntl-tpu-{'-'.join(tags)}{suffix}"
-    jobs = [[t, BASES[t][0], BASES[t][1], BASES[t][3], {**ARGS, "init_fresh_min": BASES[t][4], **BASES[t][5], **over}] for t in tags]
+    shares = over.pop("shares", None) or [1.0] * len(tags)
+    jobs = [[t, BASES[t][0], BASES[t][1], BASES[t][3], {**ARGS, "init_fresh_min": BASES[t][4], **BASES[t][5], **over, "share": s}] for t, s in zip(tags, shares, strict=True)]
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
     run = RUN.replace("__JOBS__", json.dumps(jobs)).replace("__PINS__", repr(PINS)).replace("__ADISAK__", ADISAK).replace("__BARNEY__", BARNEY)
     assert "__" not in run.replace("__init__", "").replace("__name__", ""), [l for l in run.split("\n") if "__" in l]

@@ -29,7 +29,7 @@ import ngram_own as OWN
 
 BITS = int(os.environ.get("NGRAM_BITS", 21))
 MORE_VIEWS = dict(OWN.VIEWS, phrase=dict(ngram_range=(3, 4), token_pattern=OWN.TOKEN), mark=dict(ngram_range=(1, 6), token_pattern=r"[^\w\s]|\n|\d+|[A-Z]?w+", lowercase=False),
-                  char7=dict(analyzer="char_wb", ngram_range=(6, 7), lowercase=False))
+                  char6=dict(analyzer="char_wb", ngram_range=(2, 6), lowercase=False), char7=dict(analyzer="char_wb", ngram_range=(6, 7), lowercase=False))
 
 
 def marks(text):

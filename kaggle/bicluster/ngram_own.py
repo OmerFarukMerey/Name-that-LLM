@@ -13,8 +13,30 @@ from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, HashingVectorize
 TOKEN = r"(?u)\b\w+(?:['’]\w+)?\b|[^\w\s]|\n"
 FUNCTION = set(ENGLISH_STOP_WORDS) | set("isn't aren't wasn't don't doesn't didn't can't won't it's that's there's let's i'm you're we're they're i've you've we've they've isn’t aren’t wasn’t don’t doesn’t didn’t can’t won’t it’s that’s there’s let’s i’m you’re we’re they’re".split())
 WORD = re.compile(r"\w+(?:['’]\w+)?")
+SENT = re.compile(r"(?<=[.!?:])[\"”’)\]]*\s+|\n+")
+
+
+def opening(text):
+    """The first four words of every sentence, marked with the sentence's place (first, last, other), its length class and its end mark."""
+    s = [x for x in SENT.split(str(text)) if x and x.strip()]
+    out = []
+    for i, x in enumerate(s):
+        w = re.findall(r"\w+(?:['’]\w+)?|[^\w\s]", x)
+        if not w:
+            continue
+        place = "F" if i == 0 else "L" if i == len(s) - 1 else "M"
+        n = str(min(7, int(np.log2(1 + len(w)))))
+        head = [v.lower() for v in w[:4]]
+        out += [f"o1{head[0]}", f"p{place}{head[0]}", f"n{n}{head[0]}", "o2" + "_".join(head[:2]), "o3" + "_".join(head[:3]), "o4" + "_".join(head[:4]), f"q{place}" + "_".join(head[:2]), f"s{place}{n}", "e" + w[-1] + place,
+                "t" + "_".join(v.lower() for v in w[-3:])]
+    k = [str(min(7, int(np.log2(1 + len(x.split()))))) for x in s]
+    out += ["r" + "".join(k[i:i + 3]) for i in range(max(1, len(k) - 2))] + [f"c{min(len(s), 20)}"]
+    return " ".join(out)
+
+
 VIEWS = dict(char=dict(analyzer="char_wb", ngram_range=(2, 5), lowercase=False), word=dict(ngram_range=(1, 2), token_pattern=TOKEN),
-             shape=dict(ngram_range=(1, 5), token_pattern=TOKEN, lowercase=False))
+             shape=dict(ngram_range=(1, 5), token_pattern=TOKEN, lowercase=False), open=dict(ngram_range=(1, 1), token_pattern=r"\S+", lowercase=False),
+             word3=dict(ngram_range=(1, 3), token_pattern=TOKEN))
 
 
 def shape(text):
@@ -35,7 +57,7 @@ def shape(text):
 def hashed(view, texts, bits, views=VIEWS):
     """1 + log tf per hashed column."""
     v = HashingVectorizer(n_features=2 ** bits, alternate_sign=False, norm=None, dtype=np.float32, **views[view])
-    X = v.transform([shape(t) for t in texts] if view == "shape" else texts)
+    X = v.transform([shape(t) for t in texts] if view == "shape" else [opening(t) for t in texts] if view == "open" else texts)
     X.data = 1 + np.log(X.data)
     X.sort_indices()
     return X

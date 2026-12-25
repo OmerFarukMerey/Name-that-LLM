@@ -171,3 +171,13 @@ def guard(limit_gb=17.0):
             time.sleep(0.5)
 
     threading.Thread(target=watch, daemon=True).start()
+
+
+@njit(parallel=True, cache=True)
+def rescale(idx, val, ends, factor):
+    """Multiplies the values of every view (columns below ends[v]) by its factor."""
+    for k in prange(len(idx)):
+        v = 0
+        while idx[k] >= ends[v]:
+            v += 1
+        val[k] *= factor[v]

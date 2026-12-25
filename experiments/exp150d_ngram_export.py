@@ -28,7 +28,7 @@ if __name__ == "__main__":
     labels = sorted(off.model.unique())
     L = {l: i for i, l in enumerate(labels)}
     al = pd.concat([p[["text", "model", "key", "source", "style"]], pd.DataFrame(dict(text=off.text, model=off.model, key="T:" + off.prompt, source="official", style=0.0))], ignore_index=True)
-    views = list(OWN.VIEWS)
+    views = ["char", "word", "shape"]
     space = N.Space(views, al.text.tolist(), dict(char=8), log=say)
     X = space(al.text.tolist(), space.most)
     code, names = pd.factorize(al.key)

@@ -12,7 +12,7 @@ import time
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction.text import HashingVectorizer, TfidfTransformer, TfidfVectorizer
 
 import exp134_topic_twins as W
 from exp133_official_style import mask
@@ -24,13 +24,13 @@ WORD = r"(?u)\b\w+\b|[^\w\s]"
 head = lambda t: " ".join(str(t).split()[:12])
 tail = lambda t: " ".join(str(t).split()[-12:])
 VIEWS = {
-    "words13": (lambda t: t, dict(ngram_range=(1, 3), min_df=3, max_features=1500000, token_pattern=WORD)),
     "words1": (lambda t: t, dict(ngram_range=(1, 1), min_df=3, max_features=400000, token_pattern=WORD)),
-    "phrases24": (lambda t: t, dict(ngram_range=(2, 4), min_df=2, max_features=2500000, token_pattern=WORD)),
     "chars35": (lambda t: t, dict(analyzer="char_wb", ngram_range=(3, 5), min_df=10, max_features=400000)),
-    "style": (mask, dict(analyzer="char", ngram_range=(2, 4), min_df=20, max_features=100000)),
     "opening": (head, dict(ngram_range=(1, 3), min_df=2, max_features=600000, token_pattern=WORD)),
     "closing": (tail, dict(ngram_range=(1, 3), min_df=2, max_features=600000, token_pattern=WORD)),
+    "style": (mask, dict(analyzer="char", ngram_range=(2, 4), min_df=20, max_features=100000)),
+    "words13": (lambda t: t, dict(ngram_range=(1, 3), min_df=3, max_features=1500000, token_pattern=WORD)),
+    "phrases23": (lambda t: t, dict(hashed=True, ngram_range=(2, 3), n_features=2**22, token_pattern=WORD)),
 }
 
 
@@ -91,16 +91,22 @@ def main():
                ratio=np.log(pool.text.str.split().str.len().to_numpy()[pi] / Q.text.str.split().str.len().to_numpy()[qi]).astype(np.float16), labels=np.array(labels), row=pi.astype(np.int32),
                source=pd.factorize(pool.source_dataset)[0][pi].astype(np.int16), sources=pd.factorize(pool.source_dataset)[1].to_numpy().astype("U"))
     for name, (f, args) in VIEWS.items():
-        v = TfidfVectorizer(sublinear_tf=True, dtype=np.float32, **args)
-        F = v.fit_transform(pool.text.map(f)).tocsr()
-        G = v.transform(Q.text.map(f)).tocsr()
+        if args.pop("hashed", False):                       # two- and three-word phrases: too many for a vocabulary
+            v = HashingVectorizer(alternate_sign=False, norm=None, dtype=np.float32, **args)
+            w = TfidfTransformer(sublinear_tf=True)
+            F = w.fit_transform(v.transform(pool.text.map(f))).tocsr().astype(np.float32)
+            G = w.transform(v.transform(Q.text.map(f))).tocsr().astype(np.float32)
+        else:
+            v = TfidfVectorizer(sublinear_tf=True, dtype=np.float32, **args)
+            F = v.fit_transform(pool.text.map(f)).tocsr()
+            G = v.transform(Q.text.map(f)).tocsr()
         s = np.zeros(len(qi), np.float32)
         for a in range(0, len(qi), 200000):
             s[a:a + 200000] = np.asarray(F[pi[a:a + 200000]].multiply(G[qi[a:a + 200000]]).sum(1)).ravel()
         out["v_" + name] = s.astype(np.float16)
         say(name, F.shape, "mean similarity", round(float(s.mean()), 4))
         del F, G
-    np.savez(S + "/exp134_pairs.npz", **out)
+        np.savez(S + "/exp134_pairs.npz", **out)
     say("saved")
 
 

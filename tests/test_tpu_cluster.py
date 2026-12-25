@@ -120,6 +120,29 @@ def test_training_export_and_reload(tmp_path, monkeypatch):
     assert np.abs(half - plain).max() < 0.5 and np.mean(half.argmax(1) == plain.argmax(1)) > 0.85
 
 
+def test_distinct_authors_inside_a_prompt():
+    """`distinct`: no cluster holds two answers of one model to one prompt, every passage is read once, and a member from a
+    near-twin prompt may be by anyone, the other members' authors included."""
+    packer = C.Packer(dict(header_ids=[1], open_ids_list=[[2]] * 6, close_ids=[3], eos_id=4, layers=[1]), 2, 96, 16)
+    model = np.concatenate([np.tile(np.repeat(np.arange(6), 3), 300), np.tile(np.arange(8), 300)])
+    rows = [np.arange(i * 18, i * 18 + 18) for i in range(300)] + [np.arange(5400 + i * 8, 5408 + i * 8) for i in range(300)]
+    prompt = np.concatenate([np.full(len(g), k) for k, g in enumerate(rows)])
+    n_tok = [4] * len(model)
+    cl = C.training_clusters(np.random.default_rng(0), rows, model, n_tok, packer, impostor=0.0, distinct=True)
+    assert sorted(i for c in cl for i in c) == list(range(len(model)))
+    assert all(len({int(model[i]) for i in c}) == len(c) and len({int(prompt[i]) for i in c}) == 1 for c in cl)
+    assert np.mean([len(c) >= 2 for c in cl]) > 0.6
+    near = [[rows[(k + 1) % 600]] for k in range(600)]
+    tw = C.training_clusters(np.random.default_rng(1), rows, model, n_tok, packer, impostor=0.0, near=near, near_p=1.0, distinct=True)
+    inside, across = [], []
+    for c in tw:
+        for x, a in enumerate(c):
+            for b in c[x + 1:]:
+                (inside if prompt[a] == prompt[b] else across).append(model[a] == model[b])
+    assert len(across) > 2000 and abs(np.mean(across) - 1 / 7) < 0.04      # independent authors: about one in seven of these pairs is a repeat
+    assert not any(inside)
+
+
 def test_independent_authors(tmp_path):
     """Clusters repeat an author as often as independent draws would, and where a prompt has one answer per model the other
     members' authors leave the loss: the logits of an excluded class get no gradient."""

@@ -391,15 +391,16 @@ class Packer:
 
 
 def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.27, 0.19, 0.06, 0.06), impostor=0.05, n_all=None, near=None,
-                      near_p=0.0):
-    """One pass over the passages: every prompt's answers in random clusters of 1-6 with independently drawn authors.
+                      near_p=0.0, distinct=False):
+    """One pass over the passages: every prompt's answers in random clusters of 1-6.
 
-    The hidden test repeats authors inside its prompt groups (exp113), so a reader must not learn that the authors of a
-    cluster differ. Where a prompt has several answers of a model, every member's author is drawn from the prompt's authors
-    with replacement; where it has one answer per model a repeat cannot be drawn, and `excluded` takes that rule out of the
-    loss. With probability `impostor` one member of a cluster is swapped for a random passage. near: per prompt the
-    passages of the prompts most like it; the pipeline's groups merge such prompts (exp124), so with probability near_p a
-    part of a cluster comes from one of them (a passage on its own gets such a mate)."""
+    distinct (the rule since #167, 2026-12-25): the answers to one prompt in a cluster are by different models, as in the
+    official data; that the authors differ is true there and lets a reader tell siblings apart, so the loss keeps it.
+    Without it authors are drawn with replacement where a prompt has several answers of a model, and `excluded` takes the
+    rule out of the loss where it has not (the reading of exp113, which the board did not confirm).
+    near: per prompt the passages of the prompts most like it; the pipeline's groups merge such prompts (exp124), so with
+    probability near_p a part of a cluster comes from one of them, whoever wrote it (a passage on its own gets such a mate).
+    With probability `impostor` one member of a cluster is swapped for a random passage."""
     out, home = [], []
     limit = packer.L - packer.head
     for g, rows in enumerate(group_rows):
@@ -407,15 +408,16 @@ def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.
         cells = {}
         for i in rng.permutation(rows):
             cells.setdefault(int(model[i]), []).append(int(i))
-        if len(cells) == len(rows):                         # one answer per model: a random partition
+        if distinct or len(cells) == len(rows):             # one answer per model: a random partition
             left = [int(i) for i in rng.permutation(rows)]
             while left:
                 k = 1 + int(rng.choice(len(p_k), p=p_k)) if len(left) > 1 else 1
-                cur, tok, skipped = [], 0, []
+                cur, tok, skipped, seen = [], 0, [], set()
                 for i in left:
                     t = n_tok[i] + packer.over
-                    if len(cur) < k and tok + t <= limit:
+                    if len(cur) < k and tok + t <= limit and int(model[i]) not in seen:
                         cur.append(i)
+                        seen.add(int(model[i]))
                         tok += t
                     else:
                         skipped.append(i)
@@ -447,7 +449,15 @@ def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.
                 continue
             twin = near[g][int(rng.integers(len(near[g])))]
             m = min(len(twin), int(rng.integers(1, max(2, len(c) // 2 + 1))))
-            new = [int(i) for i in rng.choice(twin, m, replace=False)]
+            if distinct:                                    # the twin's own answers differ in their authors too
+                new, seen = [], set()
+                for i in rng.permutation(twin):
+                    if len(new) < m and int(model[i]) not in seen:
+                        new.append(int(i))
+                        seen.add(int(model[i]))
+                m = len(new)
+            else:
+                new = [int(i) for i in rng.choice(twin, m, replace=False)]
             kept = c[m:] if len(c) > 1 else list(c)
             both = [kept[i] if i < len(kept) else new[i - len(kept)] for i in rng.permutation(len(kept) + m)]
             if packer.cost(n_tok, both) <= packer.L:

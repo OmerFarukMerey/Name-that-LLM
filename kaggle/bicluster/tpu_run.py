@@ -301,14 +301,15 @@ def batch_stream(data, passes, copies_of=None):
         model = y
     n_tok = [len(t) for t in toks]
     prompt, copies = repeats(rows + rows2, model)
-    rules = lambda c: C.excluded(c, model, prompt, copies)
+    distinct = bool(A.get("distinct"))
+    rules = None if distinct else lambda c: C.excluded(c, model, prompt, copies)
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
     for _ in range(passes):
         now = np.flatnonzero(RNG.random(len(rows)) < chance)
         cl = C.training_clusters(RNG, [rows[i] for i in now], model, n_tok, PACK, impostor=A["impostor"], n_all=len(data["toks"]),
-                                 near=[[rows[j] for j in data["near"][i]] for i in now] if data.get("near") else None, near_p=A.get("near_p", 0.0))
+                                 near=[[rows[j] for j in data["near"][i]] for i in now] if data.get("near") else None, near_p=A.get("near_p", 0.0), distinct=distinct)
         for _ in range(copies_of[1] if copies_of is not None else 0):
-            cl += C.training_clusters(RNG, rows2, model, n_tok, PACK, impostor=0.0)
+            cl += C.training_clusters(RNG, rows2, model, n_tok, PACK, impostor=0.0, distinct=distinct)
         cl = [cl[i] for i in RNG.permutation(len(cl))]
         for r in PACK.batches(cl, n_tok):
             b, which = PACK.build(r, toks, y, w, rules)

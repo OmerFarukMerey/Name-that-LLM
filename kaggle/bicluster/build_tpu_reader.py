@@ -47,7 +47,7 @@ ADISAK, BARNEY = "adisak/name-that-llm-generated-passages-18-models", "markbarne
 NEW = ["adisak/", "kaanefekeles/", "markbarney/", "coiland1/", "ghazarosbarseghyan91/", "tongyuexiao/", "c0nn1e/", "tadeuhayashida/"]
 ARGS = dict(deadline_s=29900, exclude_sources=["kirderf/", "coltondowning/"], max_pass_len=384, class_power=1.0, fidelity_clip=[0.7, 1.3],
             new_sources=NEW, old_keep=0.3, rows=6, length=1408, slots=112, dropout=0.25, smoothing=0.05, wd=0.02, lr=3e-5, head_lr=1e-4,
-            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, extra_min=0.6, soup=0.5, seed=0,
+            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, distinct=True, extra_min=0.6, soup=0.5, seed=0,
             # exp133 (all of it needs style_file; without one the trainer samples by source fidelity alone)
             more_rows="more_rows.parquet", style_file="style.npz", style_power=1.0, style_clip=[0.25, 4.0], least_chance=0.05,
             close_passages=30000, close_power=2.0, close_official=1, close_lr=2.5e-5, close_head_lr=1e-4)

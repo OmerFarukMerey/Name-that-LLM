@@ -1,0 +1,10 @@
+# GPU runs of 2026-12-26 (gpu_queue.py; may be edited while it runs)
+ntl-stack-a 12500
+ntl-stack-b 12500
+ntl-stack-late 3000 after ntl-stack-a,ntl-stack-b
+ntl-company 3000
+ntl-embed-pool 3000
+ntl-kimi-train 8000
+ntl-stack-glm 13500 after ntl-stack-a,ntl-stack-b
+ntl-newreaders 6500
+ntl-twin-pmi 3000

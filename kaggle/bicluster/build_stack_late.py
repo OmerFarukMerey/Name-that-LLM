@@ -124,6 +124,18 @@ def _kept_pairs(request, base, adapter, scratch):
 
 
 _da.run_both = _kept_pairs
+import atlas_rules as _ar
+_compare = _ar.compare
+
+
+def _kept_compare(moments, pairs, lengths, values):
+    d = _compare(moments, pairs, lengths, values)
+    n = len(glob.glob("/kaggle/working/late/compare_*.npz"))
+    np.savez(f"/kaggle/working/late/compare_{n}.npz", pairs=np.asarray(pairs), lengths=np.asarray(lengths), values=np.asarray(values), delta=np.asarray(d))
+    return d
+
+
+_ar.compare = _kept_compare
 '''
 
 AFTER_GLM = r'''late_snapshot("GLM-5.3 likelihood stage")

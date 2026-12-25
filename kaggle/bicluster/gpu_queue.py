@@ -1,12 +1,18 @@
 """Start private Kaggle GPU runs one after another, inside the free weekly quota.
 
-    python kaggle/bicluster/gpu_queue.py "2026-12-26 00:00:20" [--after <kernel>,<kernel>] ntl-kimi-train:5400 ntl-stack-a:12500 ...
+    python kaggle/bicluster/gpu_queue.py "2026-12-26 00:00:20" <list file>
 
-Waits (wall clock) for the UTC time, then pushes kaggle/bicluster/<kernel> in the given order. `:seconds` is the most a run is
+The list file has one run per line, in the order of their importance, and may be edited while this runs:
+
+    <kernel> <seconds> [after <kernel>,<kernel>]
+    pause                                                  (nothing is started below this line: room for a submission's commit)
+    # a comment
+
+Waits (wall clock) for the UTC time, then pushes kaggle/bicluster/<kernel>, always the first run of the list that may start: every
+kernel after "after" is COMPLETE (a run whose predecessor failed is dropped) and the quota covers it. <seconds> is the most a run is
 expected to take: a run starts only if the quota left covers it together with the runs that are still going (the account has
 pay-to-scale switched on, so the free limit must never be crossed). At most two GPU sessions run at once (Kaggle refuses a
-third; the push is then repeated). --after: the commits of the day's submissions go first (they need the same two sessions); the
-queue starts when each of them has a finished run, or after two hours. A kernel whose metadata is not private is never pushed. Ends when every run has ended.
+third; the push is then repeated). A kernel whose metadata is not private is never pushed. Ends when every run of the list has ended.
 """
 import json
 import re
@@ -20,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent / "tools"
 RESERVE = 900                       # seconds of quota that stay unused
 PATIENCE = 7200                     # seconds to wait for a late quota refresh before a run is dropped
+ENDED = ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED")
 now = lambda: datetime.now(timezone.utc).strftime("%H:%M:%S")
 
 
@@ -50,59 +57,80 @@ def quota_left():
     return 0.0
 
 
+def read_list(path):
+    """[(kernel, seconds, predecessors)] above the first "pause", and whether there is one."""
+    out, paused = [], False
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        w = line.split("#")[0].split()
+        if not w:
+            continue
+        if w[0] == "pause":
+            paused = True
+            break
+        assert len(w) == 2 or (len(w) == 4 and w[2] == "after"), line
+        meta = json.loads((HERE / w[0] / "kernel-metadata.json").read_text(encoding="utf-8"))
+        assert meta["is_private"] is True and meta["id"] == f"omerfarukmerey/{w[0]}" and (HERE / w[0] / meta["code_file"]).is_file(), w[0]
+        out.append((w[0], float(w[1]), w[3].split(",") if len(w) == 4 else []))
+    return out, paused
+
+
 def main():
-    start = datetime.strptime(sys.argv[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    args = sys.argv[2:]
-    first = args.pop(args.index("--after") + 1).split(",") if "--after" in args else []
-    todo = [(k.split(":")[0], float(k.split(":")[1])) for k in args if k != "--after"]
-    for k, _ in todo:
-        meta = json.loads((HERE / k / "kernel-metadata.json").read_text(encoding="utf-8"))
-        assert meta["is_private"] is True and meta["id"] == f"omerfarukmerey/{k}", k
-        assert (HERE / k / meta["code_file"]).is_file(), k
+    start, path = datetime.strptime(sys.argv[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc), sys.argv[2]
+    todo, _ = read_list(path)
     print(now(), "waiting for", start, "| then", todo, flush=True)
     while datetime.now(timezone.utc) < start:
         time.sleep(20)
-    limit = time.time() + 7200
-    while first and time.time() < limit:
-        first = [k for k in first if status(k) not in ("COMPLETE", "ERROR")]
-        if first:
-            time.sleep(60)
-    print(now(), "submissions committed" if not first else f"not waiting any longer for {first}", flush=True)
-    going, idle = {}, time.time()   # kernel -> (expected end, seconds); since when nothing has been started or ended
-    while todo or going:
+    going, ended, dropped, idle, told = {}, {}, set(), time.time(), None      # kernel -> expected end; kernel -> status
+    while True:
         for k in list(going):
             s = status(k)
-            if s in ("COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED"):
+            if s in ENDED:
                 print(now(), k, s, flush=True)
                 del going[k]
-                idle = time.time()
-        if todo and len(going) < 2:
-            k, need = todo[0]
-            promised = sum(max(0.0, end - time.time()) for end, _ in going.values())
-            left = quota_left()
+                ended[k], idle = s, time.time()
+        try:
+            todo, paused = read_list(path)
+            todo = [t for t in todo if t[0] not in going and t[0] not in ended and t[0] not in dropped]
+        except Exception as e:  # noqa: BLE001
+            print(now(), "the list cannot be read, nothing is started:", repr(e)[:200], flush=True)
+            time.sleep(60)
+            continue
+        if not todo and not going and not paused:
+            break
+        if told != [t[0] for t in todo]:
+            told = [t[0] for t in todo]
+            print(now(), "to do:", told, "| pause" if paused else "", flush=True)
+        left = quota_left() if todo and len(going) < 2 else 0.0
+        for k, need, before in todo:
+            if len(going) >= 2:
+                break
+            if any(b in going or b in [t[0] for t in todo] for b in before):
+                continue                                                       # a run it needs is still to come (an older one may be COMPLETE)
+            state = {b: "ERROR" if b in dropped else ended.get(b) or status(b) for b in before}
+            if any(v in ENDED[1:] for v in state.values()):
+                print(now(), "dropped", k, state, flush=True)
+                dropped.add(k)
+                break
+            if any(v != "COMPLETE" for v in state.values()):
+                continue
+            promised = sum(max(0.0, end - time.time()) for end in going.values())
             if left < need + promised + RESERVE:
                 if not going and time.time() - idle > PATIENCE:
                     print(now(), f"not started: {k} may need {need:.0f} s, {left:.0f} s of quota left", flush=True)
-                    todo.pop(0)
-                    continue
-            else:
-                out = call(["kgl.py", "kernels", "push", "-p", f"../bicluster/{k}"], 300)
-                if "successfully pushed" in out:
-                    print(now(), "started", k, f"({left:.0f} s of quota left)", flush=True)
-                    going[k] = (time.time() + need, need)
-                    todo.pop(0)
-                    idle = time.time()
-                    time.sleep(30)
-                    continue
+                    dropped.add(k)
+                break                                                          # nothing less important takes the quota of this one
+            out = call(["kgl.py", "kernels", "push", "-p", f"../bicluster/{k}"], 300)
+            if "successfully pushed" not in out:
                 print(now(), "push", k, "->", out.splitlines()[-1][:200] if out else "no answer", flush=True)
-                time.sleep(45)      # a push that timed out may have gone through
-                if status(k) in ("RUNNING", "QUEUED"):
-                    print(now(), k, "is running", flush=True)
-                    going[k] = (time.time() + need, need)
-                    todo.pop(0)
-                    continue
+                time.sleep(45)                                                 # a push that timed out may have gone through
+                if status(k) not in ("RUNNING", "QUEUED"):
+                    break
+            print(now(), "started", k, f"({left:.0f} s of quota left)", flush=True)
+            going[k], idle = time.time() + need, time.time()
+            time.sleep(30)
+            break
         time.sleep(60)
-    print(now(), "ALL ENDED, quota left", round(quota_left()), "s", flush=True)
+    print(now(), "ALL ENDED", ended, "quota left", round(quota_left()), "s", flush=True)
 
 
 if __name__ == "__main__":

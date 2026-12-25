@@ -33,8 +33,8 @@ ADISAK, BARNEY = "adisak/name-that-llm-generated-passages-18-models", "markbarne
 # sources published after the readers' own pool (their v20 pool dates from the first days of December)
 NEW = ["adisak/", "kaanefekeles/", "markbarney/", "coiland1/", "ghazarosbarseghyan91/", "tongyuexiao/", "c0nn1e/", "tadeuhayashida/"]
 ARGS = dict(deadline_s=29900, exclude_sources=["kirderf/", "coltondowning/"], max_pass_len=384, class_power=1.0, fidelity_clip=[0.7, 1.3],
-            new_sources=NEW, old_keep=0.5, rows=6, length=1408, slots=112, dropout=0.25, smoothing=0.05, wd=0.02, lr=3e-5, head_lr=1e-4,
-            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, extra_min=0.6, seed=0)
+            new_sources=NEW, old_keep=0.3, rows=6, length=1408, slots=112, dropout=0.25, smoothing=0.05, wd=0.02, lr=3e-5, head_lr=1e-4,
+            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, extra_min=0.6, soup=0.5, seed=0)
 PINS = ["jax[tpu]==0.10.2", "libtpu==0.0.42.1", "numpy==2.4.6", "safetensors==0.7.0", "tokenizers==0.22.2", "pandas", "pyarrow"]
 
 # exp114's evaluation rows (a passage alone, with a mate of its own author, with another author's); optional

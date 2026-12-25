@@ -203,3 +203,85 @@ def test_independent_authors(tmp_path):
         state, _ = tr(C.init_state(C.load_trainable(spec["ckpt"], arch, mesh)), base, b, jax.random.PRNGKey(0), 0.0, 1.0, 0.0)
         moved = np.abs(np.asarray(state["p"]["heads"]["pb"]) - before) > 1e-3
         assert not moved[5] and moved[[i for i in range(18) if i != 5]].all()
+
+
+@pytest.mark.parametrize("kind", ["mistral", "phi3"])
+def test_labelled_answers_in_a_cluster(tmp_path, monkeypatch, kind):
+    """exp141: answers with a visible author: the trainer and bicl_reader.py read the same, the tag changes the others' reading, nothing is
+    learned from the tagged answer itself, and without labelled answers a batch is what it was."""
+    spec, texts, groups, meta, toks = _make(tmp_path, kind)
+    cfg = meta["cfg"]
+    plain_packer = C.Packer(cfg, 2, 192, 24)
+    cfg["label_ids"] = [[20 + c, 40 - c] for c in range(18)]
+    json.dump(meta, open(os.path.join(spec["ckpt"], "meta.json"), "w"))
+    packer = C.Packer(cfg, 2, 192, 24)
+    assert packer.tag == 2 and packer.cost([5] * 9, [0, ~1]) == packer.cost([5] * 9, [0, 1]) + 2
+    size = {g: int((groups == g).sum()) for g in np.unique(groups)}               # a cluster holds eight answers at most
+    keep = np.array([size[g] <= 6 for g in groups])
+    texts, toks, groups = [t for t, k in zip(texts, keep) if k], [t for t, k in zip(toks, keep) if k], groups[keep]
+    n, some = len(toks), [[0, 1], [2]]
+    for a, b in zip(plain_packer.build([some], toks)[0].values(), packer.build([some], toks)[0].values()):
+        assert np.array_equal(a, b)
+    # every group gets one or two answers of other groups with their author shown
+    order = np.argsort(groups, kind="stable")
+    names = np.unique(groups)
+    refs, known = {}, {}
+    for k, g in enumerate(names):
+        other = [int(i) for i in order if groups[i] != g][k : k + 1 + k % 2]
+        refs[g] = other
+    clusters, more_text, more_group, more_known = [], [], [], []
+    y = np.zeros(n, np.int64)
+    for g in names:
+        clusters.append([int(i) for i in np.flatnonzero(groups == g)] + [~i for i in refs[g]])
+        for i in refs[g]:
+            more_text.append(texts[i]), more_group.append(g), more_known.append((i * 5 + 3) % 18)
+            known[i] = (i * 5 + 3) % 18
+    for i, c in known.items():
+        y[i] = c
+    T._float32(monkeypatch)
+    lab = list(spec["labels"])
+    number = [lab.index(meta["labels"][c]) for c in more_known]                # bicl_reader takes the classes in the spec's order
+    ref = bicl_reader.predict(dict(spec, max_k=8), texts + more_text, np.concatenate([groups, more_group]), lambda *a: None, known=[-1] * n + number)
+    bare = bicl_reader.predict(dict(spec, max_k=8), texts + more_text, np.concatenate([groups, more_group]), lambda *a: None)
+    mesh, arch, base, train = _jax(spec, meta)
+    hp = dict(dropout=0.0, smoothing=0.05, center_w=0.5, wd=0.0, clip=1.0)
+    out, seen = np.zeros((n, 18)), np.zeros(n, bool)
+    with jax.set_mesh(mesh):
+        tr, ev = C.make_steps(arch, mesh, cfg["alpha"] / cfg["r"], cfg["block_scale"], True, hp, jnp.float32)
+        for rows in packer.batches(clusters, [len(t) for t in toks]):
+            b, which = packer.build(rows, toks, known=y)
+            assert (b["w"][: len(which)] == (which >= 0)).all()
+            lp = np.asarray(ev(train, base, b)[0])[: len(which)]
+            out[which[which >= 0]], seen[which[which >= 0]] = lp[which >= 0], True
+            # the label of a tagged answer carries no loss
+            y1, y2 = y.copy(), y.copy()
+            for i in known:
+                y2[i] = (y1[i] + 1) % 18
+            b1, b2 = (dict(packer.build(rows, toks, v, None, known=y)[0]) for v in (y1, y2))
+            tagged = set(known) - {int(i) for i in which if i >= 0}
+            if tagged == set(known):
+                assert np.isclose(float(tr(C.init_state(train), base, b1, jax.random.PRNGKey(0), 0.0, 0.0, 1.0)[1]["loss"]),
+                                  float(tr(C.init_state(train), base, b2, jax.random.PRNGKey(0), 0.0, 0.0, 1.0)[1]["loss"]))
+    assert seen.all() and np.abs(out - ref["plain"][:n]).max() < 4e-4, kind
+    assert np.abs(ref["plain"][:n] - bare["plain"][:n]).max() > 1e-3                # the tag is seen
+
+
+def test_predict_shown_looks_up_the_family():
+    """The labelled answers a passage gets are by the models of the family it was read as, the closest prompt first, within the limits."""
+    cfg = dict(header_ids=[1], open_ids_list=[[2]] * 8, close_ids=[3], eos_id=4, layers=[1], label_ids=[[5]] * 18)
+    packer = C.Packer(cfg, 2, 96, 16)
+    toks, ref_toks = [[7] * 5 for _ in range(4)], [[8] * 5 for _ in range(12)]
+    ref_y, family = np.arange(12) % 6, np.array([0, 0, 0, 1, 1, 1] + [2] * 12)
+    refs = [[(k // 6, k) for k in range(12)], [], [(0, 3), (0, 4)], [(0, 0)]]
+    got = []
+
+    def ev(train, base, b):
+        return np.zeros((16, 18)), None
+
+    keep, build = packer.build, []
+    packer.build = lambda rows, *a, **k: (build.append(rows), keep(rows, *a, **k))[1]
+    out, has = C.predict_shown(ev, None, None, packer, toks, np.array([0, 0, 1, 2]), refs, ref_toks, ref_y, np.array([1, 0, 4, 5]), family, most=4)
+    got = [c for rows in build for r in rows for c in r]
+    assert has.tolist() == [True, True, True, False]                                # the last one's only reference is of another family
+    a = next(c for c in got if 0 in c)
+    assert a[:2] == [0, 1] and [ref_y[~i - 4] for i in a[2:]] == [0, 1, 2, 0]           # prompt 0's three siblings, then prompt 1's

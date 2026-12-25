@@ -191,7 +191,7 @@ def load_data(labels, tok, max_len):
     off = dict(toks=enc(tr.text), y=tr.model.map(ix).to_numpy(), key=("T:" + tr.prompt_id.astype(str)).to_numpy(), prompt=tr.prompt_id.astype(str).to_numpy())
     data = dict(toks=toks, y=y, w=w.astype(np.float32), key=key, keep=keep, near=near_groups(key), source=pd.factorize(pool.source_dataset)[0])
     if A.get("show_p"):                                      # labelled twins may be more distant: the reader learns when they are of little use
-        data["show"] = near_groups(key, A.get("show_min", A["near_min"]))
+        data["show"] = near_groups(key, A.get("show_min"))
     look_up(pool, toks, y, tr)
     if style is not None and A.get("close_passages"):       # the late stage: prompts by how official their passages look
         v = pd.Series(f * likeness(style, y, A["close_power"], 0.02, 20.0)).groupby(key).transform("mean").to_numpy()
@@ -301,7 +301,7 @@ def run_stage(tag, state, step_fn, batches, n_steps, stop_left, lr, head_lr, war
 
 def near_groups(key, least=None):
     """Per group (in groups_of's order) the groups of the most similar other prompts (build_near.py), the closest first."""
-    least = A["near_min"] if least is None else least
+    least = A.get("near_min", 0.3) if least is None else least
     if not A.get("near_file"):
         return None
     with np.load(A["near_file"], allow_pickle=False) as z:
@@ -342,7 +342,7 @@ def batch_stream(data, passes, copies_of=None):
     distinct = bool(A.get("distinct"))
     rules = None if distinct else lambda c: C.excluded(c, model, prompt, copies)
     chance = np.array([data["keep"][g].max() for g in rows]) if "keep" in data else np.ones(len(rows))
-    show = bool(HYBRID and A.get("show_p") and data.get("show"))
+    show = bool(A.get("show_p") and data.get("show"))
     if show:
         near_all = list(data["show"]) + [[]] * len(rows2)
         source = np.concatenate([data["source"], np.full(len(toks) - len(data["source"]), -1)])
@@ -386,6 +386,9 @@ if HYBRID:
     META = M.make_meta(A["ckpt"], tokenizer.token_to_id("<|im_start|>"), A["max_pass_len"], *((marks[:18], marks[18]) if marks else ()))
 else:
     META = json.load(open(os.path.join(A["ckpt"], "meta.json")))
+    if A.get("show_p"):         # exp141: a labelled answer ends with a tag that names its author; the T4 reader takes the ids from meta.json
+        META["cfg"]["label_ids"] = [tokenizer.encode(t, add_special_tokens=False).ids for t in A.get("tags") or [f" [author: {l}]" for l in META["labels"]]]
+        log("author tags:", max(map(len, META["cfg"]["label_ids"])), "tokens at most;", len({tuple(t) for t in META["cfg"]["label_ids"]}), "different ones")
 CFG = META["cfg"]
 LABELS = META["labels"]
 assert LABELS == sorted(LABELS) and len(LABELS) == 18
@@ -487,8 +490,8 @@ with jax.set_mesh(MESH):
         steps2 = int(steps_of(A["stage2_passes"] * len(LEARN["toks"])))
         steps3 = int(steps_of(A["stage2_passes"] * len(OFFICIAL["toks"]))) if HELD else 0
         close = int(steps_of(float(CLOSE["keep"].sum()))) if CLOSE else 0
-        # a reading with labelled twins costs about 1.2 of the three readings without
-        read = lambda tag: 1.05 * per_row * (size(tag) + 1.2 * sum(len(EVALS[n][0]) for n in A.get("shown_sets", {}).get(tag, []) if n in REFS and n in EVALS))
+        # a reading with labelled twins costs about 1.2 of the three readings without (27B reader), 2.5 of the one reading (cluster readers)
+        read = lambda tag: 1.05 * per_row * (size(tag) + (1.2 if HYBRID else 2.5) * sum(len(EVALS[n][0]) for n in A.get("shown_sets", {}).get(tag, []) if n in REFS and n in EVALS))
         # what has to happen after each stage, from the end backwards
         after3 = 120 + (read("soup") + 40 if soup else 0)
         after2 = after3 + (steps3 * sec * 1.1 + read("all") + 40 if steps3 else 0)

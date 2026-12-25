@@ -319,15 +319,20 @@ def make_clusters(groups, n_tok, max_k=4, max_tokens=1400, overhead=12):
 
 
 class Packer:
-    """Clusters -> batches of a fixed shape (rows x length, slots passages)."""
+    """Clusters -> batches of a fixed shape (rows x length, slots passages).
+
+    With cfg["label_ids"] (exp141: per class the tokens of an author tag) ~i in a cluster stands for passage i with its author shown: its
+    text ends with the tag, it belongs to the cluster like any answer, but nothing is learned from its own reading."""
 
     def __init__(self, cfg, rows, length, slots, pad=0):
         self.cfg, self.B, self.L, self.S, self.pad = cfg, rows, length, slots, pad
         self.over = max(len(o) for o in cfg["open_ids_list"]) + len(cfg["close_ids"])
         self.head = len(cfg["header_ids"])
+        self.tags = cfg.get("label_ids")
+        self.members, self.tag, self.ahead = len(cfg["open_ids_list"]), max(map(len, self.tags)) if self.tags else 0, False
 
     def cost(self, n_tok, cl):
-        return self.head + sum(n_tok[i] + self.over for i in cl)
+        return self.head + sum(n_tok[i] + self.over if i >= 0 else n_tok[~i] + self.over + self.tag for i in cl)
 
     def batches(self, clusters, n_tok, window=600):
         """First-fit into rows inside a window of clusters; yields lists of rows, each a list of clusters."""
@@ -356,9 +361,11 @@ class Packer:
             if cur:
                 yield cur
 
-    def build(self, rows, toks, y=None, w=None, rules=None):
-        """-> batch arrays and, per used slot, the passage index. rules: cluster -> excluded classes per member."""
+    def build(self, rows, toks, y=None, w=None, rules=None, known=None):
+        """-> batch arrays and, per used slot, the passage index. rules: cluster -> excluded classes per member. known: the class of every
+        passage that is shown (in training: y)."""
         B, L, S, c = self.B, self.L, self.S, self.cfg
+        known = y if known is None else known
         b = dict(ids=np.full((B, L), self.pad, np.int32), pos=np.zeros((B, L), np.int32), seg=np.zeros((B, L), np.int32),
                  pid=np.zeros((B, L), np.int32), row=np.zeros(S, np.int32), eos=np.zeros(S, np.int32), cnt=np.ones(S, np.float32),
                  cid=np.full(S, S - 1, np.int32), size=np.zeros(S, np.int32), y=np.full(S, -1, np.int32), w=np.zeros(S, np.float32),
@@ -370,18 +377,19 @@ class Packer:
                 ids, start = list(c["header_ids"]), at
                 if rules is not None:
                     b["no"][s:s + len(cl)] = rules(cl)
-                for m, i in enumerate(cl):
+                for m, x in enumerate(cl):
+                    i = x if x >= 0 else ~x
                     ids += c["open_ids_list"][m]
                     a = start + len(ids)
-                    ids += list(toks[i])
+                    ids += list(toks[i]) + (list(self.tags[int(known[i])]) if x < 0 else [])
                     e = start + len(ids)
                     ids += c["close_ids"]
                     b["pid"][r, a:e] = s + 1
                     b["row"][s], b["eos"][s], b["cnt"][s] = r, start + len(ids) - 1, max(1, e - a)
                     b["cid"][s], b["size"][s] = n_cl, len(cl)
                     b["y"][s] = 0 if y is None else y[i]
-                    b["w"][s] = 1.0 if w is None else w[i]
-                    which.append(i)
+                    b["w"][s] = 0.0 if x < 0 else 1.0 if w is None else w[i]
+                    which.append(x)
                     s += 1
                 at = start + len(ids)
                 b["ids"][r, start:at], b["pos"][r, start:at], b["seg"][r, start:at] = ids, np.arange(len(ids)), j + 1
@@ -471,6 +479,35 @@ def training_clusters(rng, group_rows, model, n_tok, packer, p_k=(0.15, 0.27, 0.
     return [out[i] for i in rng.permutation(len(out))]
 
 
+def show_twins(rng, clusters, home, near, rows, model, family, source, n_tok, packer, p, most=7):
+    """Adds labelled answers to a near-twin prompt to a share p of the clusters: mostly siblings of one of the cluster's authors (as a
+    submission would look them up), mostly from other sources than the cluster's, one per model and prompt. ~i stands for passage i with
+    its author shown. For the causal 27B reader they stand in front, for the cluster readers, which see everything, behind."""
+    out = []
+    for c, g in zip(clusters, home):
+        if not near[g] or rng.random() >= p:
+            out.append(c)
+            continue
+        room, want, inside = packer.L - packer.cost(n_tok, c), min(int(rng.integers(2, most + 1)), packer.members - len(c)), set(c)
+        focus, own, refs = family[model[c[int(rng.integers(len(c)))]]], source[c[0]], []
+        for t in near[g]:                                  # the closest first; some are passed over
+            if len(refs) >= want or rng.random() < 0.3:
+                continue
+            seen = set()
+            for i in rng.permutation(rows[t]):
+                i = int(i)
+                if int(model[i]) in seen or i in inside or (source[i] == own and rng.random() < 0.7) or (family[model[i]] != focus and rng.random() < 0.75):
+                    continue
+                if len(refs) >= want or room < n_tok[i] + packer.over + packer.tag:
+                    break
+                refs.append(i)
+                inside.add(i)
+                seen.add(int(model[i]))
+                room -= n_tok[i] + packer.over + packer.tag
+        out.append([~i for i in refs[::-1]] + list(c) if packer.ahead else list(c) + [~i for i in refs])      # the closest prompt next to the passages
+    return out
+
+
 def excluded(cluster, model, group, copies, classes=18):
     """(k, classes) bool: the classes a passage could not have had when its cluster was drawn: the authors of the other
     answers to the same prompt of which no further answer is left. copies[i]: answers of i's model to i's prompt."""
@@ -550,6 +587,36 @@ def predict(eval_step, train, base, packer, toks, groups, max_k=4):
         n = len(which)
         plain[which], cent[which], multi[which] = np.asarray(lp)[:n], np.asarray(lc)[:n], b["size"][:n] >= 2
     return plain, cent, multi
+
+
+def predict_shown(eval_step, train, base, packer, toks, groups, refs, ref_toks, ref_y, guess, family, max_k=4, most=4):
+    """exp141: the reading with labelled answers to near-twin prompts in the cluster. refs: per passage [(rank of the prompt, number of a
+    reference passage)], closest prompt first; guess: per passage the class it was read as without them (its family is looked up).
+    -> log-probabilities, and which passages had a labelled answer beside them (the others keep zeros)."""
+    n = len(toks)
+    every, known = list(toks) + list(ref_toks), np.concatenate([np.zeros(n, np.int64), np.asarray(ref_y, np.int64)])
+    n_tok = [len(t) for t in every]
+    clusters, seqs = make_clusters(groups, n_tok[:n], max_k, packer.L // 2, packer.over), []
+    for c in clusters:
+        fams, room, seen, got = {int(family[guess[i]]) for i in c}, packer.L - packer.cost(n_tok, c), set(), []
+        for rank, r in sorted((x for i in c for x in refs[i]), key=lambda x: x[0]):
+            if len(got) >= min(most, packer.members - len(c)):
+                break
+            key, need = (rank, int(ref_y[r])), n_tok[n + r] + packer.over + packer.tag
+            if r in seen or key in seen or int(family[ref_y[r]]) not in fams or room < need:
+                continue
+            seen.update((r, key))
+            got.append(n + r)
+            room -= need
+        if got:
+            seqs.append(list(c) + [~i for i in got])
+    out, has = np.zeros((n, 18)), np.zeros(n, bool)
+    for rows in packer.batches(seqs, n_tok, window=10**9):
+        b, which = packer.build(rows, every, known=known)
+        lp = np.asarray(eval_step(train, base, b)[0])[: len(which)]
+        k = which >= 0
+        out[which[k]], has[which[k]] = lp[k], True
+    return out, has
 
 
 def export(train, arch, cfg_dir_meta, out, dtype=np.float32):

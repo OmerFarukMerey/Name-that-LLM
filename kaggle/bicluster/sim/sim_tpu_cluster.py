@@ -26,11 +26,25 @@ every = pd.concat([d.text, x.text, k.text]).tolist()
 hs = np.array([int.from_bytes(hashlib.blake2b(t.encode(), digest_size=8).digest(), 'little') for t in every], np.uint64); sc = rng.normal(size=len(every)).astype(np.float32)
 o = np.argsort(hs); np.savez(root/'style.npz', h=hs[o][:-20], s=sc[o][:-20])
 P = [f'p{p:03d}' for p in range(20)]; json.dump({'a': [P[i::5] for i in range(5)], 'b': [P[i * 4:i * 4 + 4] for i in range(5)]}, open(root/'folds.json', 'w'))
+# exp141: near-twin prompts and the labelled answers to look up for the judged passages
+kp = [f'C:p{p}' for p in range(90)]; np.savez(root/'near.npz', keys=np.array(kp), neighbours=np.array([[(p + j) % 90 for j in (1, 2, 3)] for p in range(90)]), sim=np.full((90, 3), .5))
+base_rows = d[(d.source_dataset == 'a/b') & (d.prompt_canon != '')].reset_index(drop=True); hh = lambda t: int.from_bytes(hashlib.blake2b(t.encode(), digest_size=8).digest(), 'little')
+er = {}
+for nm, m_ in (('fresh', 60), ('official', 360), ('stack', 108)):
+    qq, rr, h_ = [], [], []
+    for i in range(m_):
+        if i % 10 == 9: continue                                # a passage without twins
+        for k_, pr in enumerate(rng.choice(base_rows.prompt_canon.unique(), 2, replace=False)):
+            for t_ in base_rows.text[base_rows.prompt_canon == pr]: qq.append(i), rr.append(k_), h_.append(hh(t_))
+    er.update({f'{nm}__q': np.array(qq), f'{nm}__rank': np.array(rr), f'{nm}__h': np.array(h_, np.uint64), f'{nm}__n': np.int64(m_), f'{nm}__close': np.zeros(len(qq))})
+np.savez(root/'refs.npz', **er)
 np.savez(root/'terms.npz', ids=fr.id.values.astype('U'), groups=np.arange(60) // 3)
 a = dict(t0=time.time(), deadline_s=float(sys.argv[2]) if len(sys.argv) > 2 else 900, out=str(root/'out'), base=spec['path'], ckpt=spec['ckpt'], pool=str(root/'pool.parquet'), vault=str(root/'vault.parquet'), train_csv=str(root/'train.csv'),
          fresh_test=str(root/'test.csv'), fresh_truth=str(root/'truth.csv'), fresh_terms=str(root/'terms.npz'), exclude_sources=['kirderf/', 'coltondowning/'], max_pass_len=12, class_power=1.0, fidelity_clip=[0.7, 1.3], new_sources=['new/'], old_keep=0.5, regroup={'new/one': str(root/'orig.parquet')}, label_check=str(root/'check.csv'),
-         rows=2, length=96, slots=16, dropout=0.1, smoothing=0.05, wd=0.01, lr=3e-3, head_lr=2e-2, lr2=1e-3, head_lr2=3e-3, ema=0.95, official_copies=1, stage2_passes=2, max_passes=5.0, eval_at=[0.5], cpu_test=True, seed=0, extra_pool=str(root/'extra.parquet'), impostor=0.03, distinct=True, extra_min=0.6, stack_rows=str(root/'stack.parquet'), soup=0.5, more_rows=str(root/'more.parquet'), style_file=str(root/'style.npz'), style_power=1.0, style_clip=[0.25, 4.0], least_chance=0.05,
+         rows=2, length=160, slots=24, dropout=0.1, smoothing=0.05, wd=0.01, lr=3e-3, head_lr=2e-2, lr2=1e-3, head_lr2=3e-3, ema=0.95, official_copies=1, stage2_passes=2, max_passes=5.0, eval_at=[0.5], cpu_test=True, seed=0, extra_pool=str(root/'extra.parquet'), impostor=0.03, distinct=True, extra_min=0.6, stack_rows=str(root/'stack.parquet'), soup=0.5, more_rows=str(root/'more.parquet'), style_file=str(root/'style.npz'), style_power=1.0, style_clip=[0.25, 4.0], least_chance=0.05,
          close_passages=300, close_power=2.0, close_official=1, close_lr=1e-3, close_head_lr=3e-3, folds=str(root/'folds.json'), fold_gap=float(os.environ.get('GAP', -1)))
+if os.environ.get('SHOW', '1') == '1':
+    a.update(near_file=str(root/'near.npz'), near_min=.3, near_p=.3, eval_refs=str(root/'refs.npz'), show_p=.5, show_min=.2, show_most=4, tags=[f'w{i} w{i + 30}' for i in range(18)], families=[i // 3 for i in range(18)], shown_sets=dict(mid=['fresh'], stage1=['fresh', 'official'], final=['fresh', 'official'], all=['fresh', 'stack'], soup=['fresh']))
 r = subprocess.run([sys.executable, str(repo/'kaggle/bicluster/tpu_run.py'), json.dumps(a)], capture_output=True, text=True)
 print(r.stdout[-6500:]); print(r.stderr[-2500:] if r.returncode else ''); print('exit', r.returncode, sorted(os.listdir(root/'out')) if (root/'out').exists() else '')
 if r.returncode == 0:
@@ -43,4 +57,8 @@ if r.returncode == 0:
     from safetensors.torch import load_file
     a0, a1, a2 = (load_file(str(d) + '/adapter/adapter_model.safetensors') for d in (spec['ckpt'], root/'out/all', root/'out/soup'))
     e = max(float((a2[k].float() - (a0[k].float() + a1[k].float()) / 2).abs().max()) for k in a0); print('average of the published and the final adapter: max error', e); assert e < 1e-5
+    if a.get('show_p'):
+        sh = rep['evals']['final']['fresh']; print('with labelled answers:', {k_: round(v_, 3) for k_, v_ in sh.items() if 'has' in k_ or 'shown' in k_}); assert sh['has'] > 0.6 and not z['fresh__shown'][~z['fresh__has']].any()
+        # the T4 reader reads the same clusters: passages of a group, then its labelled answers, from the exported checkpoint
+        m = json.load(open(ck/'meta.json')); assert len(m['cfg']['label_ids']) == 18
     print({k: {n: round(w['plain'], 3) for n, w in v.items()} for k, v in rep['evals'].items()}); print('SIM OK')

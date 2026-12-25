@@ -297,6 +297,7 @@ def make_steps(arch, mesh, scale, block_scale, bessel, hp, dtype=bf16):
 
 
 init_state = C.init_state
+show_twins = C.show_twins
 
 
 # ------------------------------------------------------------------------------------------------------------------------ batches
@@ -312,6 +313,7 @@ class Packer(C.Packer):
         self.names, self.unknown = cfg.get("names"), cfg.get("unknown")
         self.sep, self.over, self.head = int(cfg["sep_id"]), 2 if self.names else 1, 0
         self.shown_weight = float(cfg.get("shown_weight", 0.5))
+        self.members, self.tag, self.ahead = 10**6, 0, True                  # as many answers as fit, the marker is part of `over`, labelled ones in front
         assert length % 64 == 0, length
 
     def cost(self, n_tok, cl):
@@ -347,34 +349,6 @@ class Packer(C.Packer):
                 b["ids"][r, start:at], b["pos"][r, start:at], b["seg"][r, start:at] = ids, np.arange(len(ids)), j + 1
         assert s <= S
         return b, np.asarray(which)
-
-
-def show_twins(rng, clusters, home, near, rows, model, family, source, n_tok, packer, p, most=7):
-    """Puts labelled answers to a near-twin prompt in front of a share p of the clusters: mostly siblings of one of the cluster's
-    authors (as a submission would look them up), mostly from other sources than the cluster's, one per model and prompt."""
-    out = []
-    for c, g in zip(clusters, home):
-        if not near[g] or rng.random() >= p:
-            out.append(c)
-            continue
-        room, want, inside = packer.L - packer.cost(n_tok, c), int(rng.integers(2, most + 1)), set(c)
-        focus, own, refs = family[model[c[int(rng.integers(len(c)))]]], source[c[0]], []
-        for t in near[g]:                                  # the closest first; some are passed over
-            if len(refs) >= want or rng.random() < 0.3:
-                continue
-            seen = set()
-            for i in rng.permutation(rows[t]):
-                i = int(i)
-                if int(model[i]) in seen or i in inside or (source[i] == own and rng.random() < 0.7) or (family[model[i]] != focus and rng.random() < 0.75):
-                    continue
-                if len(refs) >= want or room < n_tok[i] + packer.over:
-                    break
-                refs.append(i)
-                inside.add(i)
-                seen.add(int(model[i]))
-                room -= n_tok[i] + packer.over
-        out.append([~i for i in refs[::-1]] + list(c))      # the closest prompt stands next to the passages
-    return out
 
 
 def predict(eval_step, train, base, packer, toks, groups, max_k=6):

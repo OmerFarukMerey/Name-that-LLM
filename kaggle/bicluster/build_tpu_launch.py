@@ -29,6 +29,10 @@ OWNER = "omerfarukmerey"
 FILES = ["tpu_cluster.py", "tpu_hybrid.py", "tpu_run.py", "pool_keys.py"]
 DATA = ["more_rows.parquet", "official_folds.json", "style.npz", "eval_refs.npz", "near_official.npy"]        # build_tpu_data.py
 DRY = dict(cpu_test=True, deadline_s=8500, rows=2, stage2_passes=0.1, max_passes=0.002, eval_at=[0.5], init_fresh_min=0, least_s=600, close_passages=400, fold_gap=-1)
+# exp141: what the cluster readers get for a session with labelled answers in their clusters
+SHOWN = dict(show_p=0.5, show_min=0.15, show_most=4, eval_refs="eval_refs.npz", shown_sets=dict(mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "stack"], soup=["fresh", "stack"]),
+             sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "exam", "pairs", "stack"], soup=["fresh", "exam", "stack"]), eval_at=[0.5])
+SESSIONS = {"b": [["mistral", dict(SHOWN, share=1.0)], ["phi4", dict(SHOWN, share=0.75)], ["qwen32", dict(SHOWN, share=1.3)], ["q14", dict(SHOWN, share=0.75)]]}
 # every reader the launcher may be asked for: its checkpoint and its base are attached
 TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo"]
 
@@ -95,7 +99,7 @@ def build_code(jobs):
     compile(main, "main.py", "exec")
     (CODE / "main.py").write_text(main, encoding="utf-8")
     (CODE / "jobs.json").write_text(json.dumps(rows({}), indent=1), encoding="utf-8")
-    (CODE / "jobs_dry.json").write_text(json.dumps(rows(DRY), indent=1), encoding="utf-8")
+    (CODE / "jobs_dry.json").write_text(json.dumps(rows({**DRY, "deadline_s": max(DRY["deadline_s"], 3000 * len(jobs))}), indent=1), encoding="utf-8")
     now = subprocess.run(["date", "-u", "+%Y-%m-%d %H:%M UTC"], capture_output=True, text=True).stdout.strip()
     missing = [f for f in DATA if not (CODE / f).is_file()]
     assert not missing, missing
@@ -172,7 +176,7 @@ def upload(where, note):
 
 if __name__ == "__main__":
     if sys.argv[1] == "code":
-        build_code(json.loads(sys.argv[2]))
+        build_code(SESSIONS.get(sys.argv[2]) or json.loads(sys.argv[2]))
     elif sys.argv[1] == "upload":
         upload(sys.argv[2], sys.argv[3])
     else:

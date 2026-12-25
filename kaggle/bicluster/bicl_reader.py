@@ -435,10 +435,12 @@ class Reader:
         return (torch.cat(eos + mean, -1) * scale).numpy(), L
 
 
-def predict(spec, texts, groups, log=print, model=None):
+def predict(spec, texts, groups, log=print, model=None, known=None):
     """Log-probabilities of one reader for every text: dict(plain (N, 18), cent (N, 18), multi (N,) bool, seconds).
 
-    model: a base that is loaded already, with this checkpoint's LoRA on it (several readings of one load)."""
+    model: a base that is loaded already, with this checkpoint's LoRA on it (several readings of one load).
+    known: per text its author's number in spec["labels"], or -1: a checkpoint trained with labelled answers (meta.json has label_ids,
+    exp141) reads such a text with the author's tag behind it. They come last in their group, as in the training."""
     from transformers import AutoTokenizer
 
     t0 = time.time()
@@ -450,6 +452,8 @@ def predict(spec, texts, groups, log=print, model=None):
     heads = load_file(os.path.join(ck, "heads.safetensors"))
     tok = AutoTokenizer.from_pretrained(spec["path"])
     enc = [tok(t, add_special_tokens=False).input_ids[: cfg["max_pass_len"]] for t in texts]
+    if known is not None:
+        enc = [e if k < 0 else e + list(cfg["label_ids"][meta["labels"].index(spec["labels"][k])]) for e, k in zip(enc, known)]
     n_tok = [len(e) for e in enc]
     # A 2,048-token pack needs ~1.5 GiB of activations per T4 (the attention matrix grows with the square of the pack),
     # more than Phi-4 in fp16 leaves free: packs and clusters stay at 1,280 tokens, and a pack that still runs out of

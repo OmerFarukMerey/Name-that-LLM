@@ -1028,7 +1028,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         if "residual" in late:
             swap(cells, one(cells, "%%writefile pngy_residual.py"), "strength=0.10", f"strength={float(late['residual']):.3f}")
         if "odds" in late:
-            swap(cells, one(cells, 'if not FAST_COMMIT:\n    print("Checking sibling models and typography"'), "adjusted[:, group] += 0.55 * np.clip(", f"adjusted[:, group] += {float(late['odds']):.3f} * np.clip(")
+            both = [i for i, c in enumerate(cells) if c["cell_type"] == "code" and "adjusted[:, group] += 0.55 * np.clip(" in c["source"]]
+            assert len(both) == 2, both                                       # the step itself and the plan of the Kimi pass
+            for i in both:
+                swap(cells, i, "adjusted[:, group] += 0.55 * np.clip(", f"adjusted[:, group] += {float(late['odds']):.3f} * np.clip(")
         if "atlas" in late:
             swap(cells, one(cells, "%%writefile atlas_rules.py"), "WEIGHT = 0.44\n", f"WEIGHT = {float(late['atlas']):.3f}\n")
         if "cross" in late:

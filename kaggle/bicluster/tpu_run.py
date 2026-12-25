@@ -79,14 +79,27 @@ def load_data(labels, tok, max_len):
         global PAIRS
         PAIRS = pd.read_csv(A["pairs"], dtype={"id": str})
         evals["pairs"] = (enc(PAIRS.text), PAIRS.group.to_numpy(), PAIRS.model.map(ix).to_numpy(), PAIRS.id.to_numpy())
+    if A.get("stack_rows") and os.path.isfile(A["stack_rows"]):     # exp129: fresh passages of all 18 classes, for the ensemble's weights
+        st = pd.read_parquet(A["stack_rows"])
+        evals["stack"] = (enc(st.text), st.group.to_numpy(), st.model.map(ix).to_numpy(), st.id.to_numpy())
     pool = pd.read_parquet(A["pool"])
     n0 = len(pool)
     pool = pool[~pool.source_dataset.str.startswith(tuple(A["exclude_sources"]))]
     words = pool.text.str.split().str.len()
     pool = pool[words.between(30, 300) & pool.model.isin(labels)]
     held = set(map(norm, fresh.text)) | set(map(norm, vault.text)) | set(map(norm, tr.text)) | set(map(norm, PAIRS.text if PAIRS is not None else []))
+    held |= set(map(norm, st.text)) | set(map(norm, st.text_raw)) if "stack" in evals else set()
     pool = pool[~pool.text.map(norm).isin(held)].reset_index(drop=True)
     key, single = prompt_keys(pool, A["regroup"], log)
+    n_old = len(pool)
+    if A.get("extra_pool") and os.path.isfile(A["extra_pool"]):     # exp129: sets the pool lacks; "C:" keys complete the pool's own panels
+        more = pd.read_parquet(A["extra_pool"])
+        more = more[(more.fidelity >= A["extra_min"]) & more.model.isin(labels) & more.text.str.split().str.len().between(30, 300)]
+        more = more[~more.text.map(norm).isin(held | set(pool.text.map(norm)))].reset_index(drop=True)
+        log(f"extra passages {len(more)} of {more.prompt_key.nunique()} prompts ({np.isin(more.prompt_key, key).mean():.2f} joined to a prompt of the pool):",
+            more.source_dataset.value_counts().to_dict())
+        pool = pd.concat([pool, more.drop(columns=["prompt_key"])], ignore_index=True)
+        key, single = np.concatenate([key, more.prompt_key.to_numpy().astype(str)]), np.concatenate([single, np.zeros(len(more), bool)])
     if A.get("limit_pool"):
         keep = np.sort(np.random.default_rng(1).permutation(len(pool))[: A["limit_pool"]])
         pool, key = pool.iloc[keep].reset_index(drop=True), key[keep]
@@ -98,9 +111,11 @@ def load_data(labels, tok, max_len):
     chk = pd.read_csv(A["label_check"])
     fid = {(s, m): (a + 0.02) / (b + 0.02) for s, m, a, b in zip(chk.source_dataset, chk.model, chk["mean"], chk["usual"])}
     f = np.array([fid.get(k, 1.0) for k in zip(pool.source_dataset, pool.model)])
+    if "fidelity" in pool:
+        f = np.where(pool.fidelity.notna(), pool.fidelity, f)
     w = w * np.clip(f, *A["fidelity_clip"])
     # sources published after the readers' own pool are read in every pass, the older ones in a part of the passes
-    new = pool.source_dataset.str.startswith(tuple(A["new_sources"])).to_numpy()
+    new = pool.source_dataset.str.startswith(tuple(A["new_sources"])).to_numpy() | (pool.fidelity.notna().to_numpy() if "fidelity" in pool else False)
     keep = np.where(new, 1.0, A["old_keep"])
     toks = enc(pool.text)
     log(f"pool {n0} -> {len(pool)} passages, {len(np.unique(key))} groups, {int(single.sum())} without a prompt; {int(new.sum())} from newer "
@@ -268,7 +283,7 @@ with jax.set_mesh(MESH):
     log(f"loaded {ARCH.NL} layers on {jax.device_count()} devices in {time.time() - t:.0f} s", memory())
     STEP, EVAL = C.make_steps(ARCH, MESH, SCALE, CFG["block_scale"], BESSEL, HP, dtype)
     t = time.time()
-    first = evaluate("init", TRAIN, ("train8", "fresh", "exam", "pairs"))
+    first = evaluate("init", TRAIN, ("train8", "fresh", "exam", "pairs", "stack"))
     eval_s = time.time() - t                                # two more of these follow (after each stage)
     need = A.get("init_fresh_min")
     if need and first["fresh"]["plain"] < need:
@@ -329,7 +344,7 @@ with jax.set_mesh(MESH):
             state = C.init_state(jax.tree.map(lambda x: x + 0.0, state["e"]))
             state, d2, key = run_stage("stage2", state, STEP, batch_stream(off2, 1 + int(np.ceil(A["stage2_passes"]))), steps2, 120 + 1.05 * eval_s, A["lr2"], A["head_lr2"],
                                        max(1, steps2 // 10), 0.1, 0.98, key)
-            evaluate("final", state["e"], ("train8", "fresh", "exam", "pairs"))
+            evaluate("final", state["e"], ("train8", "fresh", "exam", "pairs", "stack"))
             checkpoint("final", state["e"])
         report["done"] = True
     except Exception:

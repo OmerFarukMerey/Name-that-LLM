@@ -34,7 +34,7 @@ ADISAK, BARNEY = "adisak/name-that-llm-generated-passages-18-models", "markbarne
 NEW = ["adisak/", "kaanefekeles/", "markbarney/", "coiland1/", "ghazarosbarseghyan91/", "tongyuexiao/", "c0nn1e/", "tadeuhayashida/"]
 ARGS = dict(deadline_s=29900, exclude_sources=["kirderf/", "coltondowning/"], max_pass_len=384, class_power=1.0, fidelity_clip=[0.7, 1.3],
             new_sources=NEW, old_keep=0.5, rows=6, length=1408, slots=112, dropout=0.25, smoothing=0.05, wd=0.02, lr=3e-5, head_lr=1e-4,
-            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, seed=0)
+            lr2=1.2e-5, head_lr2=6e-5, ema=0.999, official_copies=4, stage2_passes=4, max_passes=3.0, eval_at=[0.35, 0.7], impostor=0.03, near_p=0.30, near_min=0.30, extra_min=0.6, seed=0)
 PINS = ["jax[tpu]==0.10.2", "libtpu==0.0.42.1", "numpy==2.4.6", "safetensors==0.7.0", "tokenizers==0.22.2", "pandas", "pyarrow"]
 
 # exp114's evaluation rows (a passage alone, with a mate of its own author, with another author's); optional
@@ -55,7 +55,7 @@ shared = dict(pool=find("clean_pool_v1.parquet"), label_check=find("clean_pool_l
               regroup={"__ADISAK__": find("name_that_llm_generated_passages.parquet"), "__BARNEY__": find("passages.csv", "five-models")}, vault=find("validation_vault_2700.parquet"),
               train_csv=next(p for p in ("/kaggle/input/competitions/name-that-llm/train.csv", "/kaggle/input/name-that-llm/train.csv") if os.path.isfile(p)),
               fresh_test="/kaggle/temp/freshdata/test.csv", fresh_truth="/kaggle/working/fresh_truth.csv", fresh_terms=find("terms.npz", "fresheval"), pairs="/kaggle/temp/pairs/pairs.csv",
-              near_file=find("near_prompts.npz"))
+              near_file=find("near_prompts.npz"), extra_pool=find("extra_pool.parquet"), stack_rows=find("stack_rows.parquet"))
 runs = []
 for tag, dataset, ckpt, piece, own in JOBS:
     runs.append(dict(own, **shared, tag=tag, out="/kaggle/working/" + tag, base=os.path.dirname(find("config.json", piece)),
@@ -144,7 +144,7 @@ def build(tag, suffix="", **over):
     meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python",
             "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": True, "enable_internet": True, "keywords": [],
             "dataset_sources": sorted({BASES[t][0] for t in tags}) + ["oporstone/ntl-clean-pool-v1", ADISAK, BARNEY, "jamesweatherhead/name-that-llm-18-model-verified-corpus", "kirderf/ntl-proxy-gens"],
-            "kernel_sources": [SOURCE, "omerfarukmerey/ntl-pool-near"], "competition_sources": ["name-that-llm"], "model_sources": [BASES[t][2] for t in tags], "machine_shape": "TpuV5E8"}
+            "kernel_sources": [SOURCE, "omerfarukmerey/ntl-pool-near", "omerfarukmerey/ntl-extra-prep"], "competition_sources": ["name-that-llm"], "model_sources": [BASES[t][2] for t in tags], "machine_shape": "TpuV5E8"}
     if over.get("cpu_test"):
         meta.update(enable_tpu=False)
         meta.pop("machine_shape")

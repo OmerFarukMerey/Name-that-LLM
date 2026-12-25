@@ -1,7 +1,8 @@
 """exp129: two tables from public datasets nobody in this repo used before (private CPU kernel ntl-extra-prep).
 
 stack_rows.parquet   jessieyang22/name-that-llm-generated-passages (CC0, published 2026-12-18, after the readers were trained):
-                     370 prompts x 18 models through OpenRouter, one paragraph each. Arranged like the hidden test: groups of 1-6
+                     370 prompts x 18 models through OpenRouter, one paragraph each; the version cut to about 100 words, without
+                     the 105 prompts that are near twins of official ones. Arranged like the hidden test: groups of 1-6
                      answers to one prompt, an author repeats with the chance of independent draws (swapped in from the most
                      similar other prompt). The set the ensemble's weights are fitted on; never trained on by a reader.
 extra_pool.parquet   passages the trainer's pool (oporstone/ntl-clean-pool-v1) lacks, from sets with prompt ids: columns text,
@@ -117,9 +118,12 @@ q = g.drop_duplicates("prompt_id")
 say("similarity of a prompt's answers to the closest official prompt, quantiles 10/50/90%", q.near_official.quantile([0.1, 0.5, 0.9]).round(3).tolist(),
     "| above 0.4:", int((q.near_official > 0.4).sum()), "| to the closest pool passage", q.near_pool.quantile([0.1, 0.5, 0.9]).round(3).tolist())
 print(q.sort_values("near_official", ascending=False)[["prompt_id", "near_official", "prompt"]].head(12).to_string())
-f = test_like(g.rename(columns={"prompt_id": "cluster"}), 17)
+# the version cut to about 100 words (raw lengths give the author away), without near twins of official prompts
+use = g[(g.near_official <= 0.4) & g.text_cut.notna() & g.words_cut.between(36, 275)]
+f = test_like(use.rename(columns={"prompt_id": "cluster", "text": "text_raw", "text_cut": "text", "words": "words_raw", "words_cut": "words"}), 17)
 f["id"] = ["j%05d" % i for i in range(len(f))]
-f[["id", "cluster", "model", "group", "text", "text_cut", "prompt", "form", "topic", "words", "words_cut", "near_official", "near_pool", "reasoning_tokens"]].to_parquet("/kaggle/working/stack_rows.parquet", index=False)
+print(f.groupby("model").words.describe()[["count", "min", "50%", "max"]].round(0).to_string())
+f[["id", "cluster", "model", "group", "text", "text_raw", "prompt", "form", "topic", "words", "words_raw", "near_official", "near_pool", "reasoning_tokens"]].to_parquet("/kaggle/working/stack_rows.parquet", index=False)
 say("stack rows", len(f), f.model.value_counts().to_dict())
 
 # ---- more passages for the trainer

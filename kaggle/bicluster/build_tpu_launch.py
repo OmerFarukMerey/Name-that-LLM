@@ -42,17 +42,21 @@ LAUNCH = r'''import json, os, re, shutil, subprocess, sys, time
 T0 = time.time()
 EMBEDDED, src = "/kaggle/temp/embedded", None
 # a batch session may not attach a dataset, but its own token may download one through the public API
-FETCH = "import os; os.environ['DISABLE_KAGGLE_CACHE'] = 'true'; import kagglehub; print('AT', kagglehub.dataset_download('__OWNER__/__CODE__', force_download=True))"
-for k in range(6):
-    r = subprocess.run([sys.executable, "-c", FETCH], capture_output=True, text=True)
+FETCH = "import os, sys; os.environ['DISABLE_KAGGLE_CACHE'] = 'true'; import kagglehub; print('AT', kagglehub.dataset_download('__OWNER__/__CODE__' + sys.argv[1], force_download=True))"
+older = ""
+for k in range(9):
+    r = subprocess.run([sys.executable, "-c", FETCH, older], capture_output=True, text=True)
     m = re.search(r"^AT (.+)$", r.stdout, re.M)
     if m and os.path.isfile(m.group(1) + "/main.py"):
         src = m.group(1)
         break
-    print("fetch", k, r.returncode, (r.stderr or r.stdout)[-400:], flush=True)
+    print("fetch", k, r.returncode, older, (r.stderr or r.stdout)[-400:], flush=True)
+    v = re.search(r"/versions/(\d+)", r.stderr or "")
+    if k >= 5 and v and int(v.group(1)) > 1:               # a version that was uploaded minutes ago is not served yet: the one before it is
+        older = f"/versions/{int(v.group(1)) - 1}"
     if k in (0, 3):
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "kagglehub"])
-    time.sleep(10 * (k + 1))
+    time.sleep(0 if older else 10 * (k + 1))
 env = dict(os.environ, NTL_T0=str(T0), NTL_DRY="__DRY__")
 for folder in [f for f in (src, EMBEDDED) if f]:
     print("== running", folder, json.load(open(folder + "/stamp.json")), f"after {time.time() - T0:.0f} s", flush=True)
@@ -128,9 +132,13 @@ def build_launcher(name, dry):
 
 
 def upload(where, note):
-    """A new version of the private code dataset; the folder is copied so that its metadata can name the target."""
+    """A new version of the private code dataset; the folder is copied so that its metadata can name the target. Done only when the
+    archive, which is what a launcher downloads, is served and holds these very files: on 12-25 a version was listed as ready, its
+    files too, but its archive stayed a 404 and the launcher would have run its old embedded copy."""
     import shutil
     import tempfile
+    import time
+    import zipfile
 
     name = {"dev": "ntl-tpu-code-dev", "live": "ntl-tpu-code"}[where]
     tools = HERE.parents[0] / "tools"
@@ -141,7 +149,25 @@ def upload(where, note):
         (Path(t) / "dataset-metadata.json").write_text(json.dumps(dict(title=name, id=f"{OWNER}/{name}", licenses=[dict(name="other")])), encoding="utf-8")
         there = "ready" in kgl("status", f"{OWNER}/{name}").stdout
         r = kgl("version", "-p", t, "-m", note) if there else kgl("create", "-p", t)
-        print(where, name, "new version" if there else "created (private)", (r.stdout + r.stderr).strip().splitlines()[-1][:200])
+        print(where, name, "new version" if there else "created (private)", (r.stdout + r.stderr).strip().splitlines()[-1][:200], flush=True)
+    t0 = time.time()
+    while time.time() - t0 < 900:
+        time.sleep(30)
+        with tempfile.TemporaryDirectory() as t:
+            r = kgl("download", f"{OWNER}/{name}", "-p", t)
+            z = Path(t) / f"{name}.zip"
+            if not z.is_file():
+                print(f"  {time.time() - t0:.0f} s: no archive yet:", next((l for l in (r.stdout + r.stderr).splitlines() if "Error" in l), "")[:120], flush=True)
+                continue
+            with zipfile.ZipFile(z) as a:
+                got = {i: a.read(i) for i in a.namelist()}
+        want = {f.name: f.read_bytes() for f in CODE.iterdir() if f.name != "dataset-metadata.json"}
+        wrong = sorted(k for k in want if got.get(k) != want[k]) + sorted(set(got) - set(want))
+        print(f"  {time.time() - t0:.0f} s: archive served, {len(got)} files,", "ALL EQUAL to the local folder" if not wrong else f"DIFFERENT: {wrong}", flush=True)
+        if not wrong:
+            return True
+    print("  THE ARCHIVE IS NOT SERVED: upload again", flush=True)
+    return False
 
 
 if __name__ == "__main__":

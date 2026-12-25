@@ -830,7 +830,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, r27_from=None, ngram=None, encoder=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, r27_from=None, ngram=None, encoder=None, late=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -1022,6 +1022,22 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         vote = one(cells, "if not FAST_COMMIT:\n    kimi_report")
         inserts += [(vote, [code("%%writefile glm_second.py\n" + (HERE / "glm_second.py").read_text(encoding="utf-8")), code(SECOND_BEFORE.replace("__SHARE__", str(second_look)))]),
                     (vote + 1, [code(SECOND_AFTER)])]
+    if late:                    # exp149: {"residual": 0.1, "odds": 0.55, "atlas": 0.44, "cross": 0.3, "gate": true, "glm": true}: a stage's weight, 0 / false: without it
+        unknown = set(late) - {"residual", "odds", "atlas", "cross", "gate", "glm"}
+        assert not unknown, unknown
+        if "residual" in late:
+            swap(cells, one(cells, "%%writefile pngy_residual.py"), "strength=0.10", f"strength={float(late['residual']):.3f}")
+        if "odds" in late:
+            swap(cells, one(cells, 'if not FAST_COMMIT:\n    print("Checking sibling models and typography"'), "adjusted[:, group] += 0.55 * np.clip(", f"adjusted[:, group] += {float(late['odds']):.3f} * np.clip(")
+        if "atlas" in late:
+            swap(cells, one(cells, "%%writefile atlas_rules.py"), "WEIGHT = 0.44\n", f"WEIGHT = {float(late['atlas']):.3f}\n")
+        if "cross" in late:
+            swap(cells, one(cells, "%%writefile cross_review.py"), "WEIGHT = 0.30\n", f"WEIGHT = {float(late['cross']):.3f}\n")
+        if not late.get("gate", True):
+            swap(cells, one(cells, "import numpy as np\nimport re\nfrom sklearn.feature_extraction.text import ENGLISH_STOP_WORDS"),
+                 "if not FAST_COMMIT:\n    import numpy as np,pandas as pd,os\n    _orig=validate_submission(OUT)\n", "if False:                   # exp149: without the Flash gate\n    import numpy as np,pandas as pd,os\n    _orig=validate_submission(OUT)\n")
+        if not late.get("glm", True):
+            swap(cells, one(cells, "if not FAST_COMMIT:\n    from pathlib import Path\n\n    V1_ENABLED = True"), "    V1_ENABLED = True\n", "    V1_ENABLED = False      # exp149: without the GLM-5.3 likelihood stage\n    report = dict(status='off')\n")
     if cheap_distinct:          # exp123: Roman Tamrazov's last step (public), before the final audit cells
         swap(cells, inf, "LP = {}\nif a.prefit_core:\n", 'np.savez("/kaggle/temp/whoami_groups.npz", ids=test.id.astype(str).to_numpy(dtype="U"), groups=Gte)\nLP = {}\nif a.prefit_core:\n')
         inserts.append((one(cells, "from IPython.display import display\nresult = validate_submission(OUT)"), [code((HERE / "cheap_distinct_cell.py").read_text(encoding="utf-8"))]))

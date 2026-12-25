@@ -522,7 +522,7 @@ LEARNED = '''def learned_mix(P):
     try:
         import stack_mix
 
-        return stack_mix.apply(P, LABELS, LP, BICL, json.loads(STACK), log)
+        return stack_mix.apply(P, LABELS, {**LP, **globals().get("OWN", {})}, BICL, json.loads(STACK), log)
     except Exception as _e:  # noqa: BLE001
         log("LEARNED MIX SKIPPED, the hand-set weights stay:", repr(_e)[:200])
         return P
@@ -565,6 +565,61 @@ TWINS = '''def twins_vote(P, b, which):
         return P
 
 
+'''
+
+# ngram (exp150): the own n-gram model (ngram_own.py, weights in our private dataset ntl-ngram-own), added to the finished mix with weight
+# w, with `instead` in place of the public n-gram core; a learned mix takes it as a member of its own ("ngram"). Any problem keeps the mix.
+NGRAM = '''OWN = {}
+
+
+def own_ngram():
+    try:
+        import glob
+        import subprocess
+
+        work = "/kaggle/temp/ngram"
+        os.makedirs(work, exist_ok=True)
+        pd.DataFrame({"id": test.id.astype(str).values, "text": test.text.fillna("").values}).to_csv(f"{work}/query.csv", index=False)
+        folder = os.path.dirname(sorted(glob.glob("/kaggle/input/**/ngram_own.npz", recursive=True))[0])
+        gc.collect()
+        subprocess.run([sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ngram_own.py"), "--query", f"{work}/query.csv",
+                        "--model", folder, "--out", f"{work}/ngram.npz"], check=True, timeout=1800)
+        z = np.load(f"{work}/ngram.npz", allow_pickle=False)
+        assert z["ids"].astype(str).tolist() == test.id.astype(str).tolist() and z["labels"].astype(str).tolist() == list(LABELS)
+        assert z["lp"].shape == (len(test), 18) and np.isfinite(z["lp"]).all()
+        OWN["ngram"] = z["lp"].astype(np.float64)
+    except Exception as _e:  # noqa: BLE001
+        log("OWN N-GRAM MODEL SKIPPED:", repr(_e)[:300])
+
+
+def add_ngram(P, w, instead):
+    if "ngram" not in OWN or not w:
+        return P
+    s = w * OWN["ngram"]
+    if instead:                     # the public n-gram core leaves the base blend with the weight it has there
+        n = max(1, sum(abs(v).max() > 0 for v in LP.values())) if a.sk_div else 1
+        s = s - (1.0 - a.bicl_share) / n * sum(LP[k] for k in ("svc4", "tfidf", "distort") if k in LP)
+    Q = rowsoftmax(np.log(np.maximum(P, 1e-15)) + s)
+    log(f"own n-gram model at {w}{' instead of the public core' if instead else ''}:", int((Q.argmax(1) != P.argmax(1)).sum()), f"/ {len(P)} decisions change")
+    return Q
+
+
+own_ngram()
+'''
+
+SMOKE_NGRAM = r'''# Commit-run check of the own n-gram model on the scoring image (these passages are in its training: nearly all must be right).
+if FAST_COMMIT:
+    import glob, os, subprocess, sys, time
+    import numpy as np, pandas as pd
+    _tr = pd.read_csv(Path(DATA) / "train.csv", dtype={"id": str}).groupby("model").sample(20, random_state=1).reset_index(drop=True)
+    os.makedirs("/kaggle/temp/ngram-smoke", exist_ok=True)
+    _tr[["id", "text"]].to_csv("/kaggle/temp/ngram-smoke/query.csv", index=False)
+    subprocess.run([sys.executable, "-u", "ngram_own.py", "--query", "/kaggle/temp/ngram-smoke/query.csv", "--model", os.path.dirname(sorted(glob.glob("/kaggle/input/**/ngram_own.npz", recursive=True))[0]),
+                    "--out", "/kaggle/temp/ngram-smoke/out.npz"], check=True)
+    _z = np.load("/kaggle/temp/ngram-smoke/out.npz", allow_pickle=False)
+    _acc = float((_z["labels"].astype(str)[_z["lp"].argmax(1)] == _tr.model.to_numpy()).mean())
+    assert _z["ids"].astype(str).tolist() == _tr.id.tolist() and _acc > 0.95, _acc
+    print(f"own n-gram model smoke ok: {_acc:.3f} of {len(_tr)} train rows", flush=True)
 '''
 
 SMOKE_TWINS = r'''# Commit-run check of the topic twins on the scoring image: mount, index, model, time.
@@ -710,7 +765,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, r27_from=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, twins=None, fast27=False, r27_from=None, ngram=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -749,11 +804,16 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         fitted = json.dumps(json.loads(Path(stack).read_text(encoding="utf-8")), separators=(",", ":"))
         assert mix.count(a) == 1 and "'" not in fitted and "\\" not in fitted
         mix = mix.replace(a, f"STACK = '{fitted}'\n\n\n" + LEARNED)
-    if twins:           # {"b": weight, "which": "trees" | "linear" | "both"}
+    if twins or ngram:  # twins: {"b": weight, "which": "trees" | "linear" | "both"}; ngram: {"w": weight, "instead": true}
         i, j = mix.index("P = bicl_distinct("), mix.index('write(P, "base blend")\n')
         line = mix[i:j].rstrip("\n")
         assert line.count("\n") == 0 and line.startswith("P = ")
-        mix = mix[:i] + TWINS + f"P = twins_vote({line[4:]}, {float(twins['b'])}, {twins.get('which', 'trees')!r})\n" + mix[j:]
+        line = line[4:]
+        if ngram:
+            line = f"add_ngram({line}, {float(ngram.get('w', 0.0))}, {bool(ngram.get('instead'))})"
+        if twins:
+            line = f"twins_vote({line}, {float(twins['b'])}, {twins.get('which', 'trees')!r})"
+        mix = mix[:i] + (NGRAM + "\n\n" if ngram else "") + (TWINS if twins else "") + f"P = {line}\n" + mix[j:]
     swap(cells, inf, 'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n',
          'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n' + runner)
     old = cells[inf]["source"]
@@ -874,8 +934,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
             swap(cells, stage, '            "--max-cover",\n', f'            "{k}",\n            "{v}",\n            "--max-cover",\n')
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
     after_run += [code(SMOKE_TWINS.replace("__WHICH__", twins.get("which", "trees")))] if twins else []
+    after_run += [code(SMOKE_NGRAM)] if ngram else []
     learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
     learned += [code(f"%%writefile {f}\n" + (HERE / f).read_text(encoding="utf-8")) for f in ("twins.py", "twins_worker.py", "twins_refs.py")] if twins or looked_up else []
+    learned += [code("%%writefile ngram_own.py\n" + (HERE / "ngram_own.py").read_text(encoding="utf-8"))] if ngram else []
     learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 or fast27 else []
     inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
     if fast27:
@@ -937,6 +999,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
     if twins or looked_up:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/ntl-twins-index"] + (["omerfarukmerey/ntl-twins-model"] if twins and twins.get("which") == "family" else [])
+    if ngram:
+        m["dataset_sources"] = m["dataset_sources"] + ["omerfarukmerey/ntl-ngram-own"]
     if r27_from:
         m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + r27_from.split(":")[0]]
     if own:

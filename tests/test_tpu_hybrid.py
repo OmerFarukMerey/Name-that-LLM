@@ -284,3 +284,29 @@ def test_the_t4_reader_reads_what_the_trainer_read(tmp_path, monkeypatch):
     out = X.predict(whole, Tok(), head, [have.index(l) for l in LABELS], spec, [str(i) for i in range(len(toks))], groups, log=lambda *a: None)
     _close(out["plain"], want)
     assert out["multi"].tolist() == multi.tolist()
+    # exp135: an adapter with author markers, read without and with labelled twins in front
+    names, unknown = list(range(60, 78)), 80
+    meta = H.make_meta(str(ck), SEP, names=names, unknown=unknown)
+    P, rng = H.Packer(meta["cfg"], 2, 256, 24), np.random.default_rng(4)
+    ref_y, guess = rng.integers(0, 18, 12), rng.integers(0, 18, len(toks))
+    lists = [sorted({(int(rng.integers(0, 3)), int(r)) for r in rng.choice(12, 5, replace=False)}) if i % 4 else [] for i in range(len(toks))]
+    lists = [v + [(3, int(r)) for r in np.flatnonzero(ref_y == guess[i])[:1]] for i, v in enumerate(lists)]
+    with jax.set_mesh(mesh):
+        want, _, _ = H.predict(ev, tr, B, P, toks, groups)
+        shown, has = H.predict_shown(ev, tr, B, P, toks, groups, lists, toks[5:17], ref_y, guess, np.arange(18), max_k=4, most=3)
+        H.export(tr, arch, meta, str(tmp_path / "named"))
+    assert 5 < has.sum() < len(toks)
+    spec = dict(ckpt=str(tmp_path / "named"), max_k=6, max_cluster_tokens=248, temp=1.0, most=3, length=256, shown_w=0.6)
+    refs = dict(lists=lists, text=[str(i) for i in range(5, 17)], label=[LABELS[c] for c in ref_y], guess=[LABELS[c] for c in guess])
+    read = lambda sp, r: X.predict(whole, Tok(), head, [have.index(l) for l in LABELS], sp, [str(i) for i in range(len(toks))], groups, log=lambda *a: None, refs=r)
+    out = read(spec, refs)
+    _close(out["without"], want)
+    assert out["has"].tolist() == has.tolist() and not out["shown"][~has].any()
+    _close(out["shown"][has], shown[has])
+    _close(out["plain"][~has], want[~has])
+    mix = 0.4 * out["without"] + 0.6 * out["shown"]
+    assert np.abs(out["plain"] - (mix - np.logaddexp.reduce(mix, 1, keepdims=True)))[has].max() < 1e-9
+    only = read(dict(spec, shown_only=True), refs)               # passages with twins are not read twice
+    _close(only["plain"][has], shown[has])
+    _close(only["plain"][~has], want[~has])
+    _close(read(spec, None)["plain"], want)

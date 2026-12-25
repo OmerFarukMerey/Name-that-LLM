@@ -5,7 +5,7 @@ generations and the 18-class set of exp129 (it is a test set for everything else
 prompts). Model: fitted on pool passages, their own prompt and their own source left out.
 
     PYTHONPATH=src:experiments:kaggle/bicluster python kaggle/bicluster/build_twins_index.py [--dry]     -> ntl-twins-index
-Output: index/ (twins.Index.save), model.npz (linear weights), trees.txt (LightGBM), report.json
+Output: index/ (twins.Index.save), passages.parquet (its texts), model.npz (linear weights), trees.txt (LightGBM), report.json
 """
 import json
 import sys
@@ -43,7 +43,9 @@ c = pd.DataFrame(dict(text=s.text_raw, model=s.model, source="jessieyang22/name-
 g = pd.read_csv(find("ntl_kgen_all.csv"), low_memory=False)
 g = g[(g.passed_filter == True) & (g.finish.fillna("stop") == "stop") & g.text.notna()]
 d = pd.DataFrame(dict(text=g.text, model=g.model, source="kirderf/ntl-proxy-gens", key="K:" + g.prompt_id.astype(str)))
-p = pd.concat([d, a, b, c], ignore_index=True)                      # kirderf's own prompt ids win over the pool's for his passages
+e2 = pd.read_parquet(find("extra2.parquet"))                       # exp136
+e = pd.DataFrame(dict(text=e2.text, model=e2.model, source=e2.source_dataset, key=e2.prompt_key.astype(str)))
+p = pd.concat([d, a, b, c, e], ignore_index=True)                   # kirderf's own prompt ids win over the pool's for his passages
 p["n"] = p.text.map(norm)
 official = set(tr.text.map(norm))
 n = p.text.str.split().str.len()
@@ -53,6 +55,7 @@ p = p[size >= 2].drop(columns="n").reset_index(drop=True)
 say("index:", len(p), "passages,", p.key.nunique(), "prompts;", p.source.value_counts().head(8).to_dict())
 ix = twins.Index.build(p, labels, VIEWS, log=say)
 ix.save("/kaggle/working/index")
+p.to_parquet("/kaggle/working/passages.parquet", index=False)       # the texts in the index's order: references for the 27B reader (exp135)
 say("saved", {f: round(os.path.getsize("/kaggle/working/index/" + f) / 2**20) for f in sorted(os.listdir("/kaggle/working/index"))})
 # the model: pool passages against the other sources' answers to other prompts
 three = np.isin(ix.group, np.flatnonzero(pd.Series(ix.label).groupby(ix.group).nunique() >= 3))
@@ -106,7 +109,7 @@ def main(dry):
     meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python", "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": False,
             "enable_internet": False, "keywords": [], "docker_image": DOCKER,
             "dataset_sources": ["oporstone/ntl-clean-pool-v1", "adisak/name-that-llm-generated-passages-18-models", "markbarney/ntl-matched-passages-five-models-1k", "kirderf/ntl-proxy-gens"],
-            "kernel_sources": ["omerfarukmerey/ntl-extra-prep"], "competition_sources": ["name-that-llm"], "model_sources": []}
+            "kernel_sources": ["omerfarukmerey/ntl-extra-prep", "omerfarukmerey/ntl-extra2-prep"], "competition_sources": ["name-that-llm"], "model_sources": []}
     (HERE / name).mkdir(exist_ok=True)
     (HERE / name / f"{name}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
     (HERE / name / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

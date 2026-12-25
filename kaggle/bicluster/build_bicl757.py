@@ -618,7 +618,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, own=None, temps=None, q38=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -640,6 +640,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         for old, new in SPLIT_RUNNER:
             assert runner.count(old) == 1, old
             runner = runner.replace(old, new)
+    if q38:         # exp132: the retrained Qwen3.8-27B reader reads whole prompt groups, as one more reader with its own worker
+        a = '"bicl_worker.py"),'
+        assert runner.count(a) == 1
+        runner = runner.replace(a, 'spec.get("worker", "bicl_worker.py")),')
     if stack:
         a = "P = bicl_distinct(bicl_family(bicl_mix(blend(LP))))\n"
         fitted = json.dumps(json.loads(Path(stack).read_text(encoding="utf-8")), separators=(",", ":"))
@@ -655,6 +659,14 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
     swap(cells, run, '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ]\n',
          '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n'
          + (f"    MODELS = [m for m in MODELS if m[\"name\"] not in {sorted(drop)!r}]\n" if drop else ""))
+    if q38:         # {"from": "<kernel>:<folder>", "w": weight, "temp": temperature}
+        kernel, folder = q38["from"].split(":")
+        extra = dict(name="bicl_q38", type="bicl", worker="r27_context.py", w=float(q38.get("w", 0.3)), temp=float(q38.get("temp", 1.0)), max_k=int(max_k or 6),
+                     **({"open_below": float(open_below)} if open_below else {}), **({"split_above": float(split_above)} if split_above else {}))
+        swap(cells, run, '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n',
+             '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n'
+             f'    MODELS.append(dict({extra!r}, reference=R27_REFERENCE, shards=R27_SHARDS, wheels_assets=R27_WHEEL_ASSETS, work="/kaggle/temp/r27/base",\n'
+             f'                       ckpt=os.path.dirname(sorted(glob.glob("/kaggle/input/**/{kernel}/{folder}/adapter_config.json", recursive=True))[0])))\n')
     if "ll8v5" in drop:
         # the 16 GB Llama copy to /tmp only serves ll8v5 (186 s on a fast session, ~1,500 s on a slow one)
         setup = one(cells, "if not FAST_COMMIT:\n    import glob\n    import json\n    import os")
@@ -752,6 +764,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
             swap(cells, stage, '            "--max-cover",\n', f'            "{k}",\n            "{v}",\n            "--max-cover",\n')
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
     learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
+    learned += [code("%%writefile r27_context.py\n" + (HERE / "r27_context.py").read_text(encoding="utf-8"))] if q38 else []
     inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
     if second_look:
         swap(cells, one(cells, "%%writefile v1_stage.py"), *SECOND_STAGE)
@@ -785,6 +798,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + ("; repeated labels of a family inside a prompt group are separated when it is cheap (Roman Tamrazov's step)" if cheap_distinct else "")
         + (f"; the {second_look:.0%} least certain GLM decisions are taken again with Kimi-K3's likelihoods" if second_look else "")
         + (f"; checkpoints trained further by us: {own}" if own else "")
+        + (f"; the Qwen3.8-27B reader retrained by us reads whole prompt groups: {q38}" if q38 else "")
         + ("; the base ensemble's weights fitted on fresh passages of all 18 classes" if stack else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
@@ -802,6 +816,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         m["dataset_sources"] = m["dataset_sources"] + ["stupidxie/ntl-v20-models"]
     if second_look:
         m["kernel_sources"] = m["kernel_sources"] + [KIMI_TRAIN_KERNEL]
+    if q38:
+        m["kernel_sources"] = m["kernel_sources"] + ["omerfarukmerey/" + q38["from"].split(":")[0]]
     if own:
         m["kernel_sources"] = m["kernel_sources"] + sorted({"omerfarukmerey/" + v.split(":")[0] for v in own.values()})
     if any(READERS[n][3] == "phi4" for n in readers) or gemflash > 0:

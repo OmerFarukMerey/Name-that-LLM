@@ -299,6 +299,13 @@ def test_the_t4_reader_reads_what_the_trainer_read(tmp_path, monkeypatch):
     spec = dict(ckpt=str(tmp_path / "named"), max_k=6, max_cluster_tokens=248, temp=1.0, most=3, length=256, shown_w=0.6)
     refs = dict(lists=lists, text=[str(i) for i in range(5, 17)], label=[LABELS[c] for c in ref_y], guess=[LABELS[c] for c in guess])
     read = lambda sp, r: X.predict(whole, Tok(), head, [have.index(l) for l in LABELS], sp, [str(i) for i in range(len(toks))], groups, log=lambda *a: None, refs=r)
+    # by_family: a sequence holds only passages of a prompt group that go by one vendor
+    by = np.unique([f"{g}|{X.FAMILY(l)}" for g, l in zip(groups, refs["guess"])], return_inverse=True)[1]
+    with jax.set_mesh(mesh):
+        shown2, has2 = H.predict_shown(ev, tr, B, P, toks, by, lists, toks[5:17], ref_y, guess, np.arange(18), max_k=4, most=3)
+    out = read(dict(spec, by_family=True), refs)
+    assert np.array_equal(out["has"], has2) and has2.sum() >= 3
+    _close(out["shown"][has2], shown2[has2])
     out = read(spec, refs)
     _close(out["without"], want)
     assert out["has"].tolist() == has.tolist() and not out["shown"][~has].any()

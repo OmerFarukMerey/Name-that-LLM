@@ -768,7 +768,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         kernel, folder = q38["from"].split(":")
         extra = dict(name="bicl_q38", type="bicl", worker="r27_context.py", w=float(q38.get("w", 0.3)), temp=float(q38.get("temp", 1.0)), max_k=int(max_k or 6),
                      **({"open_below": float(q38.get("open", open_below))} if open_below else {}), **({"split_above": float(split_above)} if split_above else {}),
-                     **({"twins_refs": True, "shown_w": float(q38.get("shown_w", 1.0)), "shown_only": bool(q38.get("shown_only", False)), "most": int(q38.get("most", 7))} if q38.get("twins") else {}))
+                     **({"twins_refs": True, "shown_w": float(q38.get("shown_w", 1.0)), "shown_only": bool(q38.get("shown_only", False)), "most": int(q38.get("most", 7)), **({"by_family": True} if q38.get("by_family") else {})} if q38.get("twins") else {}))
         swap(cells, run, '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n',
              '        {"name": "deb", "type": "enc", "ckpt": DEB, "w": 1.0},\n    ] + BICL_SPECS\n'
              f'    MODELS.append(dict({extra!r}, reference=R27_REFERENCE, shards=R27_SHARDS, wheels_assets=R27_WHEEL_ASSETS, work="/kaggle/temp/r27/base",\n'
@@ -846,7 +846,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         assert set(own) <= set(readers)
         a = "for _s in BICL_SPECS:\n    assert os.path.isfile("
         assert specs.count(a) == 1
-        more = lambda v: dict(twins_refs=True, **{k: v[k] for k in ("shown_w", "shown_only", "most") if k in v}) if v.get("twins") else {}
+        more = lambda v: dict(twins_refs=True, **{k: v[k] for k in ("shown_w", "shown_only", "most", "by_family") if k in v}) if v.get("twins") else {}
         specs = specs.replace(a, OWN.replace("__OWN__", repr({k: (*v["from"].split(":"), more(v)) for k, v in own.items()})) + a)
     smoke_cell = SMOKE
     if smoke_only:      # the commit run exercises these readers only (the others ran in earlier commits)

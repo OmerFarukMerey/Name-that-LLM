@@ -235,7 +235,10 @@ def predict(model, tok, head, order, spec, texts, groups, log=log, refs=None):
     shown, has, streams = np.zeros((n, 18)), np.zeros(n, bool), 0
     temp = float(spec.get("temp", 1.0))
     if refs is not None and names:
-        seqs = twins_in_front(groups, ids, refs["lists"], cut(refs["text"]), refs["label"], refs["guess"], names, unknown, sep, int(spec.get("max_k_shown", 4)), int(spec.get("most", 7)), int(spec.get("length", 1408)))
+        by = groups
+        if spec.get("by_family"):                            # the passages of a group that go by one vendor together: all their labelled answers are of its models
+            _, by = np.unique([f"{g}|{FAMILY(l)}" for g, l in zip(groups, refs["guess"])], return_inverse=True)
+        seqs = twins_in_front(by, ids, refs["lists"], cut(refs["text"]), refs["label"], refs["guess"], names, unknown, sep, int(spec.get("max_k_shown", 4)), int(spec.get("most", 7)), int(spec.get("length", 1408)))
         log(f"labelled twins in front: {len(seqs)} sequences, {sum(len(s) for s, _ in seqs)} tokens")
         if seqs:
             streams = streams or two_at_once(model, head, seqs, n, pad, log)
@@ -313,8 +316,14 @@ def main():
     r = predict(model, tok, head, [have.index(l) for l in spec["labels"]], spec, [texts[i] for i in entry], cluster, refs=refs)
     keep = np.flatnonzero(main_)
     rows = entry[keep]
+    more = {}
+    for k, v in enumerate(spec.get("variants", [])):         # other settings on the same load, for tests
+        t1 = time.time()
+        x = predict(model, tok, head, [have.index(l) for l in spec["labels"]], dict(spec, **v), [texts[i] for i in entry], cluster, refs=refs)
+        more.update({f"v{k}__{n}": x[n][keep] for n in ("plain", "without", "shown", "has")}, **{f"v{k}__seconds": time.time() - t1})
+        log("variant", v, f"{time.time() - t1:.0f} s")
     np.savez(a.out + ".tmp.npz", ids=q.id.values[rows].astype("U"), rows=rows, plain=r["plain"][keep].astype(np.float32), cent=r["cent"][keep].astype(np.float32),
-             multi=r["multi"][keep], without=r["without"][keep].astype(np.float32), shown=r["shown"][keep].astype(np.float32), has=r["has"][keep], seconds=time.time() - t)
+             multi=r["multi"][keep], without=r["without"][keep].astype(np.float32), shown=r["shown"][keep].astype(np.float32), has=r["has"][keep], seconds=time.time() - t, **more)
     os.replace(a.out + ".tmp.npz", a.out)
     log("saved", a.out, len(rows))
 

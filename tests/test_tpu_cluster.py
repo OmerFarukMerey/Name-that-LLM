@@ -320,6 +320,11 @@ def test_second_reading_on_the_t4_equals_the_trainer(tmp_path, monkeypatch):
     assert 0.4 < has.mean() < 1
     only = bicl_reader.predict(dict(spec, shown_only=True, shown_tokens=160), texts, groups, quiet, refs=refs)
     assert np.abs(only["plain"] - want)[has].max() < 4e-4 and only["multi"][has].all() and len(only["plain"]) == n
+    by = np.unique([f"{g}|{l}" for g, l in zip(groups, refs["guess"])], return_inverse=True)[1]                   # one vendor per cluster
+    with jax.set_mesh(mesh):
+        want2, has2 = C.predict_shown(ev, train, base, C.Packer(cfg, 2, 160, 24), toks, by, lists, ref_toks, ref_y, guess, np.arange(18), most=4)
+    split = bicl_reader.predict(dict(spec, shown_only=True, shown_tokens=160, by_family=True), texts, groups, quiet, refs=refs)
+    assert has2.sum() > 3 and np.abs(split["plain"] - want2)[has2].max() < 4e-4
     alone = np.array([(groups == g).sum() for g in groups]) == 1
     assert np.abs(only["plain"] - first["plain"])[~has & alone].max(initial=0) < 4e-4                     # untouched passages
     half = bicl_reader.predict(dict(spec, shown_w=0.4, shown_tokens=160), texts, groups, quiet, refs=refs)

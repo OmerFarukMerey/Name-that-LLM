@@ -471,7 +471,7 @@ def predict(spec, texts, groups, log=print, model=None, known=None, refs=None):
     known: per text its author's number in spec["labels"], or -1: a checkpoint trained with labelled answers (meta.json has label_ids,
     exp141) reads such a text with the author's tag behind it. They come last in their group, as in the training.
     refs: dict(lists, text, label, guess), see with_labelled: such a checkpoint reads the passages that have labelled answers a second time
-    beside them; spec: shown_w, the weight of that reading (1), shown_only, no first reading for them, most, max_k_shown, shown_tokens."""
+    beside them; spec: shown_w, the weight of that reading (1), shown_only, no first reading for them, most, max_k_shown, shown_tokens, by_family."""
     from transformers import AutoTokenizer
 
     t0 = time.time()
@@ -494,7 +494,10 @@ def predict(spec, texts, groups, log=print, model=None, known=None, refs=None):
     if refs is not None and cfg.get("label_ids"):
         ref_enc = [tok(t, add_special_tokens=False).input_ids[: cfg["max_pass_len"]] for t in refs["text"]]
         tags = dict(zip(meta["labels"], cfg["label_ids"]))
-        second = with_labelled(groups, n_tok, refs, [len(e) for e in ref_enc], cfg, int(spec.get("max_k_shown", 4)), int(spec.get("most", 4)),
+        by = groups
+        if spec.get("by_family"):               # the passages of a group that go by one vendor together: all their labelled answers are of its models
+            _, by = np.unique([f"{g}|{family(l)}" for g, l in zip(groups, refs["guess"])], return_inverse=True)
+        second = with_labelled(by, n_tok, refs, [len(e) for e in ref_enc], cfg, int(spec.get("max_k_shown", 4)), int(spec.get("most", 4)),
                                int(spec.get("shown_tokens", 1408 if spec.get("quant_4bit") else 1280)))      # a pack of 1,280 tokens is what Phi-4 in fp16 has room for
         if spec.get("shown_only"):
             done = {i for c, _ in second for i in c}

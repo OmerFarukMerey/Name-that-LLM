@@ -34,7 +34,9 @@ SHOWN = dict(show_p=0.5, show_min=0.15, show_most=4, eval_refs="eval_refs.npz", 
              sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "exam", "pairs", "stack"], soup=["fresh", "exam", "stack"]), eval_at=[0.5],
              # about half a pass of new passages each: a little more per step than ARGS has for three passes; `soup`, the average with the published weights, is exported too
              lr=5e-5, head_lr=1.5e-4, close_lr=3e-5, close_head_lr=1e-4, lr2=1.5e-5, head_lr2=6e-5)
-SESSIONS = {"b": [["mistral", dict(SHOWN, share=1.0)], ["gemma", dict(SHOWN, share=1.25)], ["qwen32", dict(SHOWN, share=1.3)], ["phi4", dict(SHOWN, share=0.7)]]}
+SESSIONS = {"b": [["mistral", dict(SHOWN, share=1.0)], ["gemma", dict(SHOWN, share=1.25)], ["qwen32", dict(SHOWN, share=1.3)], ["phi4", dict(SHOWN, share=0.7)]],
+            # the readers that read 900 (Phi-4, Qwen3-14B) and 500 (Mistral) tokens per second on two T4s, longer each: labelled answers multiply the tokens
+            "fast": [["phi4", dict(SHOWN, share=1.0)], ["q14", dict(SHOWN, share=1.0)], ["mistral", dict(SHOWN, share=1.15)]]}
 # every reader the launcher may be asked for: its checkpoint and its base are attached
 TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo", "gemma"]
 

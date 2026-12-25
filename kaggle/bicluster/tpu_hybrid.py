@@ -380,10 +380,12 @@ def export(train, arch, meta, out, dtype=np.float32):
                     pick = (lambda x: x[b, j]) if kind == "lin" else (lambda x: x[b])
                     n = f"base_model.model.model.language_model.layers.{arch.layer(b, 3 if j is None else j)}.{HF[m]}"
                     sd[n + ".lora_A.weight"], sd[n + ".lora_B.weight"] = np.ascontiguousarray(pick(host[m]["A"])), np.ascontiguousarray(pick(fused))
-    sd["base_model.model.score.weight"] = np.asarray(jax.device_get(train["heads"]["score"])).astype(np.float32)
+    # the head in the order r27_stage.py expects, so that the adapter can stand in for e162 as it is
+    order = E162 if set(E162) == set(meta["labels"]) else meta["labels"]
+    sd["base_model.model.score.weight"] = np.ascontiguousarray(np.asarray(jax.device_get(train["heads"]["score"])).astype(np.float32)[[meta["labels"].index(l) for l in order]])
     assert all(np.isfinite(v).all() for v in sd.values()), "non-finite adapter"
     save_file(sd, os.path.join(out, "adapter_model.safetensors"))
-    cfg = {"r": meta["cfg"]["r"], "lora_alpha": meta["cfg"]["alpha"], "task_type": "SEQ_CLS", "labels": meta["labels"], "separator": meta["cfg"]["sep_id"]}
+    cfg = {"r": meta["cfg"]["r"], "lora_alpha": meta["cfg"]["alpha"], "task_type": "SEQ_CLS", "labels": order, "separator": meta["cfg"]["sep_id"]}
     json.dump(cfg, open(os.path.join(out, "adapter_config.json"), "w"), indent=1)
     json.dump(meta, open(os.path.join(out, "meta.json"), "w"))
 

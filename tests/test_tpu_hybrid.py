@@ -174,3 +174,50 @@ def test_training_learns_and_sequences_do_not_leak(tmp_path):
     new = st.load_file(str(tmp_path / "new" / "adapter_model.safetensors"))
     ref = _reference(model, new, np.arange(18), [_sequence([i], toks) for i in range(6)])
     _close(alone, np.stack([ref[i] for i in range(6)]))
+
+
+def test_the_t4_reader_reads_what_the_trainer_read(tmp_path, monkeypatch):
+    """r27_context.py (torch, padded batches, both orders) against tpu_hybrid.predict, with transformers' model in fp32 as the base."""
+    import types
+
+    stage = types.ModuleType("r27_stage")                     # the public line's module; only its adapter hooks matter here
+
+    def attach_adapter(model, folder, labels):
+        cfg, sd_ = json.load(open(folder / "adapter_config.json")), st.load_file(str(folder / "adapter_model.safetensors"))
+        assert cfg["labels"] == labels
+        n = 0
+        for k, A in sd_.items():
+            if ".lora_A." in k:
+                m, B_ = model.get_submodule(k.removesuffix(".lora_A.weight").replace("base_model.model.", "", 1)), sd_[k.replace("lora_A", "lora_B")]
+                m.register_forward_hook(lambda m, a, out, A=A, B_=B_, s=cfg["lora_alpha"] / cfg["r"]: out + s * (a[0] @ A.T) @ B_.T)
+                n += 1
+        return sd_["base_model.model.score.weight"], n
+
+    stage.attach_adapter = attach_adapter
+    monkeypatch.setitem(sys.modules, "r27_stage", stage)
+    sys.modules.pop("r27_context", None)
+    import r27_context as X
+
+    model, base, ck, sd, order, toks, groups = _make(tmp_path)
+    mesh, arch, meta = C.devices_mesh(), H.Arch(str(base)), H.make_meta(str(ck), SEP)
+    B, tr = H.load_base(C.Shards(str(base)), arch, mesh, jnp.float32), H.load_trainable(str(ck), arch, mesh)
+    with jax.set_mesh(mesh):
+        _, ev = H.make_steps(arch, mesh, ALPHA / R, 1.0, False, dict(dropout=0.0, smoothing=0.05, wd=0.0, clip=1.0), jnp.float32)
+        want, _, multi = H.predict(ev, tr, B, H.Packer(meta["cfg"], 2, 256, 24), toks, groups)
+        H.export(tr, arch, meta, str(tmp_path / "ours"))
+    whole = types.SimpleNamespace(model=types.SimpleNamespace(language_model=model))
+    whole.get_submodule = lambda n: model.get_submodule(n.removeprefix("model.language_model."))
+    have = json.load(open(tmp_path / "ours" / "adapter_config.json"))["labels"]
+    head, n = X.R.attach_adapter(whole, tmp_path / "ours", have)
+    assert n == sum(isinstance(m, torch.nn.Linear) for m in model.modules())
+
+    class Tok:
+        pad_token_id, eos_token_id = 0, 0
+
+        def __call__(self, texts, **kw):
+            return {"input_ids": [toks[int(t)] for t in texts]}
+
+    spec = dict(ckpt=str(tmp_path / "ours"), max_k=6, max_cluster_tokens=248, temp=1.0)
+    out = X.predict(whole, Tok(), head, [have.index(l) for l in LABELS], spec, [str(i) for i in range(len(toks))], groups, log=lambda *a: None)
+    _close(out["plain"], want)
+    assert out["multi"].tolist() == multi.tolist()

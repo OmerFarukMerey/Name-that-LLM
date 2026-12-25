@@ -31,7 +31,9 @@ DATA = ["more_rows.parquet", "official_folds.json", "style.npz", "eval_refs.npz"
 DRY = dict(cpu_test=True, deadline_s=8500, rows=2, stage2_passes=0.1, max_passes=0.002, eval_at=[0.5], init_fresh_min=0, least_s=600, close_passages=400, fold_gap=-1)
 # exp141: what the cluster readers get for a session with labelled answers in their clusters
 SHOWN = dict(show_p=0.5, show_min=0.15, show_most=4, eval_refs="eval_refs.npz", shown_sets=dict(mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "stack"], soup=["fresh", "stack"]),
-             sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "exam", "pairs", "stack"], soup=["fresh", "exam", "stack"]), eval_at=[0.5])
+             sets=dict(init=["fresh", "exam", "stack"], mid=["fresh"], stage1=["fresh"], close=["fresh"], final=["fresh", "exam", "pairs", "stack"], soup=["fresh", "exam", "stack"]), eval_at=[0.5],
+             # about half a pass of new passages each: a little more per step than ARGS has for three passes; `soup`, the average with the published weights, is exported too
+             lr=5e-5, head_lr=1.5e-4, close_lr=3e-5, close_head_lr=1e-4, lr2=1.5e-5, head_lr2=6e-5)
 SESSIONS = {"b": [["mistral", dict(SHOWN, share=1.0)], ["gemma", dict(SHOWN, share=1.25)], ["qwen32", dict(SHOWN, share=1.3)], ["phi4", dict(SHOWN, share=0.7)]]}
 # every reader the launcher may be asked for: its checkpoint and its base are attached
 TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo", "gemma"]

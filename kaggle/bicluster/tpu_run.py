@@ -262,7 +262,8 @@ def checkpoint(tag, train):
     meta["cfg"]["max_pass_len"] = A["max_pass_len"]
     meta["origin"] = dict(init=os.path.basename(A["ckpt"].rstrip("/")), pool=os.path.basename(A["pool"]), tag=tag, args={k: A[k] for k in ("lr", "head_lr", "official_copies", "stage2_passes")})
     t = time.time()
-    M.export(train, ARCH, meta, os.path.join(OUT, tag))
+    # the checkpoints on the way in half precision: four readers with five checkpoints each would fill 15 of the 20 GB a notebook may write
+    M.export(train, ARCH, meta, os.path.join(OUT, tag), np.float16 if tag in ("latest", "stage1", "close") else np.float32)
     log(f"checkpoint {tag} written in {time.time() - t:.0f} s")
 
 

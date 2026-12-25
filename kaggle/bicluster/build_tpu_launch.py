@@ -1,0 +1,128 @@
+"""A TPU notebook that fetches its training code when it starts, not when it is pushed.
+
+A TPU session waits 17-34 h in the queue and only one may wait, so whatever is wrong or missing in the recipe at the push stays.
+Here the notebook is only a launcher: at its start it downloads the newest version of the private dataset ntl-tpu-code (kagglehub with
+the session's own token) and runs its main.py. Should the download or that code fail, the copy inside the notebook runs.
+
+    python kaggle/bicluster/build_tpu_launch.py code '<jobs>'              -> ntl-tpu-code/ (upload: kaggle datasets create / version)
+    python kaggle/bicluster/build_tpu_launch.py launch <name> [--dry]      -> the launcher notebook, private
+
+<jobs>: [["q38c", {"share": 1.0, ...}], ...] = tags of build_tpu_reader.BASES with settings that differ from ARGS; for a dry launcher
+(CPU session, tiny model, real data) main.py takes jobs_dry.json, the same jobs with the rehearsal's sizes.
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nlm"))
+import build_tpu_reader as B  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+CODE = HERE / "ntl-tpu-code"
+OWNER = "omerfarukmerey"
+FILES = ["tpu_cluster.py", "tpu_hybrid.py", "tpu_run.py", "pool_keys.py"]
+DRY = dict(cpu_test=True, deadline_s=8500, rows=2, stage2_passes=0.1, max_passes=0.002, eval_at=[0.5], init_fresh_min=0, least_s=600)
+# every reader the launcher may be asked for: its checkpoint and its base are attached
+TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo"]
+
+END = '''# the launcher runs its own copy when nothing was trained here
+trained = [j[0] for j in JOBS if any(os.path.isdir(f"/kaggle/working/{j[0]}/{t}") for t in ("stage1", "final"))]
+say("trained:", trained)
+sys.exit(0 if trained else 5)
+'''
+
+LAUNCH = r'''import json, os, re, shutil, subprocess, sys, time
+T0 = time.time()
+EMBEDDED, src = "/kaggle/temp/embedded", None
+# a batch session may not attach a dataset, but its own token may download one through the public API
+FETCH = "import os; os.environ['DISABLE_KAGGLE_CACHE'] = 'true'; import kagglehub; print('AT', kagglehub.dataset_download('__OWNER__/ntl-tpu-code', force_download=True))"
+for k in range(6):
+    r = subprocess.run([sys.executable, "-c", FETCH], capture_output=True, text=True)
+    m = re.search(r"^AT (.+)$", r.stdout, re.M)
+    if m and os.path.isfile(m.group(1) + "/main.py"):
+        src = m.group(1)
+        break
+    print("fetch", k, r.returncode, (r.stderr or r.stdout)[-400:], flush=True)
+    if k in (0, 3):
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "kagglehub"])
+    time.sleep(10 * (k + 1))
+env = dict(os.environ, NTL_T0=str(T0), NTL_DRY="__DRY__")
+for folder in [f for f in (src, EMBEDDED) if f]:
+    print("== running", folder, json.load(open(folder + "/stamp.json")), f"after {time.time() - T0:.0f} s", flush=True)
+    for f in os.listdir(folder):
+        if os.path.isfile(os.path.join(folder, f)):
+            shutil.copy(os.path.join(folder, f), "/kaggle/working/" + f)
+    code = subprocess.run([sys.executable, "-u", "main.py"], cwd="/kaggle/working", env=env).returncode
+    print("== exit", code, f"after {time.time() - T0:.0f} s", flush=True)
+    if code == 0 or time.time() - T0 > 3 * 3600:        # a failure within three hours leaves room for the copy inside the notebook
+        break
+'''
+
+
+def sources():
+    data = {B.BASES[t][0] for t in TAGS} | {B.BASES[t][2][8:] for t in TAGS if B.BASES[t][2].startswith("dataset:")}
+    data |= {"oporstone/ntl-clean-pool-v1", B.ADISAK, B.BARNEY, "jamesweatherhead/name-that-llm-18-model-verified-corpus", "kirderf/ntl-proxy-gens"}
+    return sorted(data), sorted({B.BASES[t][2] for t in TAGS if not B.BASES[t][2].startswith("dataset:")})
+
+
+def build_code(jobs):
+    def rows(extra):
+        out = []
+        for tag, own in jobs:
+            d, ckpt, _, piece, least, base = B.BASES[tag]
+            out.append([tag, d, ckpt, piece, {**B.ARGS, "init_fresh_min": least, **base, **own, **extra}])
+        return out
+
+    CODE.mkdir(exist_ok=True)
+    for f in FILES:
+        (CODE / f).write_bytes((HERE / f).read_bytes())
+    run = B.RUN.replace("JOBS = json.loads('__JOBS__')", "JOBS = json.load(open('jobs_dry.json' if os.environ.get('NTL_DRY') == '1' else 'jobs.json'))")
+    run = run.replace("T0 = time.time()\n", "T0 = float(os.environ.get('NTL_T0') or time.time())\n", 1)
+    run = run.replace("__PINS__", repr(B.PINS)).replace("__ADISAK__", B.ADISAK).replace("__BARNEY__", B.BARNEY)
+    assert "NTL_DRY" in run and "NTL_T0" in run and "__" not in run.replace("__init__", "").replace("__name__", "")
+    main = "\n\n".join([B.FRESH.replace("__SEED__", str(B.SEED)), B.PAIRS, run, END])
+    compile(main, "main.py", "exec")
+    (CODE / "main.py").write_text(main, encoding="utf-8")
+    (CODE / "jobs.json").write_text(json.dumps(rows({}), indent=1), encoding="utf-8")
+    (CODE / "jobs_dry.json").write_text(json.dumps(rows(DRY), indent=1), encoding="utf-8")
+    now = subprocess.run(["date", "-u", "+%Y-%m-%d %H:%M UTC"], capture_output=True, text=True).stdout.strip()
+    (CODE / "stamp.json").write_text(json.dumps(dict(built=now, jobs=[[t, o] for t, o in jobs])), encoding="utf-8")
+    (CODE / "dataset-metadata.json").write_text(json.dumps(dict(title="ntl-tpu-code", id=f"{OWNER}/ntl-tpu-code", licenses=[dict(name="other")]), indent=1), encoding="utf-8")
+    print("code:", sorted(p.name for p in CODE.iterdir()), (CODE / "stamp.json").read_text())
+
+
+def build_launcher(name, dry):
+    code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
+    files = {p.name: p.read_text(encoding="utf-8") for p in sorted(CODE.iterdir()) if p.suffix in (".py", ".json") and p.name != "dataset-metadata.json"}
+    embed = "import json, os\nos.makedirs('/kaggle/temp/embedded', exist_ok=True)\nfor name, text in json.loads(r'''" + json.dumps(files).replace("'", "\\u0027") \
+        + "''').items():\n    open('/kaggle/temp/embedded/' + name, 'w', encoding='utf-8').write(text)\n"
+    space = {}
+    exec(compile(embed.replace("/kaggle/temp/embedded", str(HERE / name / "check")), "embed", "exec"), space)      # the copy survives the trip
+    for f, t in files.items():
+        p = HERE / name / "check" / f
+        assert p.read_text(encoding="utf-8") == t, f
+        p.unlink()
+    (HERE / name / "check").rmdir()
+    cells = [{"cell_type": "markdown", "metadata": {}, "source": f"# {name}\n\nexp106 / exp132: trains authorship readers on a TPU v5e-8; the code is fetched at the start. Private."},
+             code(embed), code(LAUNCH.replace("__OWNER__", OWNER).replace("__DRY__", "1" if dry else "0"))]
+    nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                                       "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 4}
+    data, models = sources()
+    meta = {"id": f"{OWNER}/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python", "kernel_type": "notebook", "is_private": True,
+            "enable_gpu": False, "enable_tpu": not dry, "enable_internet": True, "keywords": [], "dataset_sources": data,
+            "kernel_sources": [B.SOURCE, "omerfarukmerey/ntl-pool-near", "omerfarukmerey/ntl-extra-prep"], "competition_sources": ["name-that-llm"], "model_sources": models}
+    if not dry:
+        meta["machine_shape"] = "TpuV5E8"
+    (HERE / name / f"{name}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
+    (HERE / name / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print("launcher", name, "dry" if dry else "TPU", len(data), "datasets", len(models), "models;", json.loads(files["stamp.json"]))
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "code":
+        build_code(json.loads(sys.argv[2]))
+    else:
+        (HERE / sys.argv[2] / "check").mkdir(parents=True, exist_ok=True)
+        build_launcher(sys.argv[2], "--dry" in sys.argv)

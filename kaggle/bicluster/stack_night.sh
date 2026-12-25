@@ -20,5 +20,17 @@ run exp150c_style35 experiments/exp150c_ngram_mix.py $S $S/ngram/pred_full_style
 run exp137 experiments/exp137_stack_twins.py $S ${=A} --votes $V
 run exp131_plain experiments/exp131_fit_stack.py $S/stack_plain.json ${=A}
 run exp131_style experiments/exp131_fit_stack.py $S/stack_style.json ${=A} --style
+run exp131_joint_plain experiments/exp131_fit_stack.py $S/stack_joint_plain.json ${=A} --lp ngram=$S/ngram/pred_full_style35.npz --votes $V
+run exp131_joint_style experiments/exp131_fit_stack.py $S/stack_joint_style.json ${=A} --lp ngram=$S/ngram/pred_full_style35.npz --votes $V --style
 run exp144 experiments/exp144_stack_shapes.py $S ${=A}
+cat > $S/plans.json <<'PLANS'
+{"as submitted": [["bicl_phi4", 1.0], ["bicl_q14", 1.0], ["bicl_mistral", 0.8], ["bicl_gemma", 0.8], ["bicl_qwen32", 0.8]],
+ "without Qwen3-32B": [["bicl_phi4", 1.0], ["bicl_q14", 1.0], ["bicl_mistral", 0.8], ["bicl_gemma", 0.8]],
+ "without Gemma": [["bicl_phi4", 1.0], ["bicl_q14", 1.0], ["bicl_mistral", 0.8], ["bicl_qwen32", 0.8]],
+ "without Mistral": [["bicl_phi4", 1.0], ["bicl_q14", 1.0], ["bicl_gemma", 0.8], ["bicl_qwen32", 0.8]],
+ "large readers below 0.6 only": [["bicl_phi4", 1.0], ["bicl_q14", 1.0], ["bicl_mistral", 0.6], ["bicl_gemma", 0.6], ["bicl_qwen32", 0.6]],
+ "large readers everywhere": [["bicl_phi4", 1.0], ["bicl_q14", 1.0], ["bicl_mistral", 1.0], ["bicl_gemma", 1.0], ["bicl_qwen32", 1.0]],
+ "the two fast ones": [["bicl_phi4", 1.0], ["bicl_q14", 1.0]]}
+PLANS
+run exp146 experiments/exp146_plan.py $S $S/plans.json ${=A} --votes $V
 echo "=== done $(date -u +%H:%M:%S)"

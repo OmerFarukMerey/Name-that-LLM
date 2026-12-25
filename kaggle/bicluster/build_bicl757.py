@@ -479,6 +479,21 @@ OPEN_MIX = [('''    wsum = sum(float(s.get("w", 1.0)) for s in used)
     log("bicl passages read:", {s["name"]: int(BICL[s["name"]]["rows"].sum()) for s in used})
 ''')]
 
+# stack (exp131): weights fitted on fresh passages of all 18 classes (stack_mix.py) in place of the hand-set ones. Which groups the
+# large readers read and how they are split is still decided by the hand-set mix; any problem keeps that mix.
+LEARNED = '''def learned_mix(P):
+    try:
+        import stack_mix
+
+        return stack_mix.apply(P, LABELS, LP, BICL, json.loads(STACK), log)
+    except Exception as _e:  # noqa: BLE001
+        log("LEARNED MIX SKIPPED, the hand-set weights stay:", repr(_e)[:200])
+        return P
+
+
+P = bicl_distinct(bicl_family(learned_mix(bicl_mix(blend(LP)))))
+'''
+
 SMOKE = r'''# Commit-run check of the Bi-Cluster readers on the scoring image: mounts, weights, forward, heads.
 if FAST_COMMIT:
     import os, time
@@ -595,7 +610,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, stack=None, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -617,6 +632,11 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         for old, new in SPLIT_RUNNER:
             assert runner.count(old) == 1, old
             runner = runner.replace(old, new)
+    if stack:
+        a = "P = bicl_distinct(bicl_family(bicl_mix(blend(LP))))\n"
+        fitted = json.dumps(json.loads(Path(stack).read_text(encoding="utf-8")), separators=(",", ":"))
+        assert mix.count(a) == 1 and "'" not in fitted and "\\" not in fitted
+        mix = mix.replace(a, f"STACK = '{fitted}'\n\n\n" + LEARNED)
     swap(cells, inf, 'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n',
          'RUNNERS = {"l24": run_l24, "enc": run_enc, "r27": run_r27}\n' + runner)
     old = cells[inf]["source"]
@@ -716,7 +736,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         else:
             swap(cells, stage, '            "--max-cover",\n', f'            "{k}",\n            "{v}",\n            "--max-cover",\n')
     after_run = ([code(smoke_cell)] if smoke else []) + ([code(WATCHDOG)] if watchdog else [])
-    inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)]), (mounts + 1, [code(specs)])]
+    learned = [code("%%writefile stack_mix.py\n" + (HERE / "stack_mix.py").read_text(encoding="utf-8"))] if stack else []
+    inserts = [(run + 1, after_run), (inf, [code(reader), code(worker)] + learned), (mounts + 1, [code(specs)])]
     if second_look:
         swap(cells, one(cells, "%%writefile v1_stage.py"), *SECOND_STAGE)
         swap(cells, one(cells, "%%writefile paired_reader.py"), *SECOND_FEATURES)
@@ -748,6 +769,7 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + ("; they see each other's text only, not the markers" if content else "") + (f"; centred head at {twin}" if twin != 0.15 else "")
         + ("; repeated labels of a family inside a prompt group are separated when it is cheap (Roman Tamrazov's step)" if cheap_distinct else "")
         + (f"; the {second_look:.0%} least certain GLM decisions are taken again with Kimi-K3's likelihoods" if second_look else "")
+        + ("; the base ensemble's weights fitted on fresh passages of all 18 classes" if stack else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))
     assert "Bi-Cluster readers" in cells[0]["source"]
     out = dict(nb, cells=cells)

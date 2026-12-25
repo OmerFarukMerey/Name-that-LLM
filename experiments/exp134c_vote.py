@@ -3,7 +3,8 @@
 vote(view, top, power, shrink): for a passage, the similarity to each model's answers minus the prompt's mean, weighted by the
 prompt's closeness ^ power, summed over the `top` closest prompts and divided by (weight + shrink). Learned: a conditional logit
 over the 18 models on several votes, fitted on pool passages (their own prompt left out).
-Judged alone on every set and on top of the submissions' mix on the fresh rows (coefficient by prompt-grouped cross-validation).
+Judged alone on every set and on top of the submissions' mix on the fresh rows whose prompt is in no source of the pool (878 of
+1,460: 250 of kirderf's 623 prompts are other people's, with answers in the pool), coefficient by prompt-grouped cross-validation.
 
     PYTHONPATH=src:experiments python experiments/exp134c_vote.py <scratch dir>
 """
@@ -66,9 +67,11 @@ def main():
     base, y = lsm(np.tensordot(w0, X, 1)), r.y
     fresh = np.flatnonzero(T.set == "fresh")
     assert (T.y[fresh] == y).all() and list(T.labels) == list(r.labels)
-    prompts = np.unique(r.prompt)
+    new = ~np.load(S + "/fresh_known.npy")                   # scratch clean_fresh.py
+    base, y, fresh, prompt = base[new], y[new], fresh[new], np.asarray(r.prompt)[new]
+    prompts = np.unique(prompt)
     fold = {p: i % 5 for i, p in enumerate(np.random.default_rng(0).permutation(prompts))}
-    fold = np.array([fold[p] for p in r.prompt])
+    fold = np.array([fold[p] for p in prompt])
     n = np.arange(len(y))
     nll = lambda z, i=slice(None): -lsm(z)[n, y][i].mean()
     cls = sorted(set(y))

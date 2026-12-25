@@ -34,9 +34,8 @@ VIEWS = {
 }
 
 
-def main():
-    S = sys.argv[1]
-    n_pool = int(sys.argv[2]) if len(sys.argv) > 2 else 12000
+def load(S):
+    """The index (passages of prompts with 3+ models, their prompt keys) and the sets that are judged."""
     norm = lambda s: re.sub(r"\W+", " ", str(s).lower()).strip()
     pool = pd.read_parquet(S + "/dl/oporstone/clean_pool_v1.parquet")
     tr = pd.read_csv("data/raw/train.csv", dtype={"id": str})
@@ -56,6 +55,18 @@ def main():
     key, single = np.concatenate([key, more.prompt_key.to_numpy().astype(str)]), np.concatenate([single, np.zeros(len(more), bool)])
     ok = ~single & (pd.Series(key).map(pool.groupby(key).model.nunique()).to_numpy() >= 3)
     pool, key = pool[ok].reset_index(drop=True), key[ok]
+    return pool, key, dict(fresh=fresh, stack=stack, exam=exam, official=tr)
+
+
+def index_texts(S):
+    return load(S)[0]
+
+
+def main():
+    S = sys.argv[1]
+    n_pool = int(sys.argv[2]) if len(sys.argv) > 2 else 12000
+    pool, key, sets = load(S)
+    fresh, stack, exam, tr = (sets[k] for k in ("fresh", "stack", "exam", "official"))
     code, names = pd.factorize(key)
     labels = sorted(tr.model.unique())
     ix = {l: i for i, l in enumerate(labels)}

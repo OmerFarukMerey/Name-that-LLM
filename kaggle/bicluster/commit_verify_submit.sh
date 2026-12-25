@@ -46,7 +46,8 @@ MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-m6q-k6-o8-sp "as ntl-bicl-m6q-k6-o8; two passages of a prompt group whose author the mix so far takes for the same with probability above 0.35 are read in different clusters (the readers assume that all authors of a group differ)"
      ntl-bicl-m6q-k6-g72-o8 "as ntl-bicl-m6q-k6-o8, GLM stage with the reader team's own weights (hybrid alpha 0.60, marginal weight 0.72, cover 0.42; were 0.55 / 1.2 / 0.40)"
      ntl-bicl-m5q-tw30-cd "0.773 line with five Bi-Cluster readers (Phi-4, Qwen3-14B, Mistral-24B, Gemma-4 31B, Qwen3-32B) in groups of 6, no DeBERTa, the reader team's GLM weights + topic twins: labelled public answers on a passage's subject vote for its author (weight 0.3) + equal sibling labels inside a prompt separated when it is cheap (Roman Tamrazov's step)"
-     ntl-bicl-m5q-tw30-cd-k2 "as ntl-bicl-m5q-tw30-cd + the 8% least certain GLM decisions taken again with Kimi-K3's likelihoods")
+     ntl-bicl-m5q-tw30-cd-k2 "as ntl-bicl-m5q-tw30-cd + the 8% least certain GLM decisions taken again with Kimi-K3's likelihoods"
+     ntl-bicl-m5q-tf40-cd "0.773 line with five Bi-Cluster readers (Phi-4, Qwen3-14B, Mistral-24B, Gemma-4 31B, Qwen3-32B) in groups of 6, no DeBERTa, the reader team's GLM weights + topic twins: labelled public answers on a passage's subject vote for its author, the choice inside a vendor by a model fitted for it (weight 0.4) + equal sibling labels inside a prompt separated when it is cheap (Roman Tamrazov's step)")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done
 st() { for i in 1 2 3 4 5; do s=$(kt kernels status omerfarukmerey/$1 | tail -1); echo "$s" | grep -q "KernelWorkerStatus\|denied\|404" && break; sleep 30; done; echo "$s"; }

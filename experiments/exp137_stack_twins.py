@@ -8,6 +8,7 @@ Judged plainly and with importance weights exp(official-style log-odds) (exp133b
 With --votes the production votes (full index, this author's answers left out) are compared too: the 18-way model and the family-fitted
 one (exp134i); the rest of the report then uses the family-fitted votes.
 """
+import os
 import sys
 
 import numpy as np
@@ -36,6 +37,13 @@ if VOTES:
     KINDS["full index, 18-way"] = (twins.centred(lin) + twins.centred(tree)) / 2
     KINDS["full index, family-fitted"] = V = twins.combine(lin, tree, fam, D.labels)
     close = q["stack__closest"][i]
+if os.path.isfile(S + "/ridge_stack.npz"):                      # exp140: a ridge classifier per passage on its twins (local index), beside the votes
+    r, o = (np.load(f"{S}/ridge_{s}.npz", allow_pickle=False) for s in ("stack", "official"))
+    assert (r["y"][at] == D.y).all()
+    for top in ("top60", "top120", "top240"):
+        ridge = (r[top][at] / o[top].std((0, 2))[None, :, None]).mean(1)
+        for c in (0.3, 0.6, 1.0):
+            KINDS[f"votes + {c} x ridge {top}"] = V + c * ridge
 readers = [n for n in ("bicl_phi4", "bicl_q14", "bicl_mistral", "bicl_gemma", "bicl_qwen32", "bicl_olmo") if n in D.BICL]
 u = np.load(S + "/judge_style.npz")["stack"][at]
 u = np.exp(np.clip(u - pd.Series(u).groupby(D.y).transform("mean").to_numpy(), -3, 3))

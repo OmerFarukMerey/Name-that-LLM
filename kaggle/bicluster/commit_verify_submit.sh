@@ -48,6 +48,7 @@ MSG=(ntl-bicl-lean-s85 "$BASE with the readers at share 0.85 (0.764 = 0.7)"
      ntl-bicl-m5q-tw30-cd "0.773 line with five Bi-Cluster readers (Phi-4, Qwen3-14B, Mistral-24B, Gemma-4 31B, Qwen3-32B) in groups of 6, no DeBERTa, the reader team's GLM weights + topic twins: labelled public answers on a passage's subject vote for its author (weight 0.3) + equal sibling labels inside a prompt separated when it is cheap (Roman Tamrazov's step)"
      ntl-bicl-m5q-tw30-cd-k2 "as ntl-bicl-m5q-tw30-cd + the 8% least certain GLM decisions taken again with Kimi-K3's likelihoods"
      ntl-bicl-m5q-tf40-cd "0.773 line with five Bi-Cluster readers (Phi-4, Qwen3-14B, Mistral-24B, Gemma-4 31B, Qwen3-32B) in groups of 6, no DeBERTa, the reader team's GLM weights + topic twins: labelled public answers on a passage's subject vote for its author, the choice inside a vendor by a model fitted for it (weight 0.4) + equal sibling labels inside a prompt separated when it is cheap (Roman Tamrazov's step)"
+     ntl-bicl-m5q-tf30-ng "as ntl-bicl-m5q-tf40-cd (votes at 0.3) + our own n-gram model, fitted on 465,000 public passages, in place of the public n-gram core (weight 0.4)"
      ntl-bicl-m5q-tf40-cd-k2 "as ntl-bicl-m5q-tf40-cd + the 8% least certain GLM decisions taken again with Kimi-K3's likelihoods")
 target=$(date -u -j -f "%Y-%m-%d %H:%M:%S" "$1" +%s); shift
 for k in "$@"; do [ -z "${MSG[$k]}" ] && { echo "no message for $k, stopping"; exit 1; }; done

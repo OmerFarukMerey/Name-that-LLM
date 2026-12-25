@@ -1,5 +1,6 @@
 # GPU runs of 2026-12-26 (gpu_queue.py; may be edited while it runs)
 ntl-stack-a 12500
+pause   # until both submissions of tonight are committed (removed by a background job)
 ntl-stack-b 12500
 ntl-stack-late 3000 after ntl-stack-a,ntl-stack-b
 ntl-company 3000

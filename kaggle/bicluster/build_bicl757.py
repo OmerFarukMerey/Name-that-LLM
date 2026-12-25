@@ -595,7 +595,7 @@ else:
 
 def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), gemflash=0.0, smoke=True, config=None,
           args=None, distinct=0.0, weights=None, smoke_only=None, gemma_spec=None, reader_from=None, olmo_spec=None,
-          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, **knobs):
+          qwen32_spec=None, max_k=None, watchdog=False, glm=None, open_below=None, split_above=None, second_look=None, cheap_distinct=False, cross=None, content=False, **knobs):
     """smoke=False skips the commit-run reader check (5 min of GPU): for knob-only variants of a build whose commit
     already passed it on the same image and inputs."""
     nb = fork(name, **knobs)
@@ -670,6 +670,10 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         a = f'"w": w, "temp": t, "max_k": {int(max_k)}, **('
         assert specs.count(a) == 1, a
         specs = specs.replace(a, f'"w": w, "temp": t, "max_k": {int(max_k)}, "split_above": {float(split_above)}, **(')
+    if cross is not None or content:        # exp118: the passages of a cluster see each other in the first part of the layers / their text only
+        a = f'"w": w, "temp": t, "max_k": {int(max_k)}, '
+        assert specs.count(a) == 1, a
+        specs = specs.replace(a, a + (f'"cross": {float(cross)}, ' if cross is not None else "") + ('"content": True, ' if content else ""))
     if any(READERS[n][3] == "qwen32" for n in readers):
         a, b = "_bases = {\n", '"ckpt": f"{_v24}/{c}/{c}"'
         assert specs.count(a) == 1 and specs.count(b) == 1
@@ -740,6 +744,8 @@ def build(name, share, readers=("bicl_phi4", "bicl_q14"), twin=0.15, drop=(), ge
         + (f"; up to {max_k} passages of a prompt read together" if max_k else "") + (f"; GLM stage {glm}" if glm else "")
         + (f"; the large readers read only prompt groups with a passage below {open_below}" if open_below else "")
         + (f"; passages that share their author with probability above {split_above} are read in different clusters" if split_above else "")
+        + (f"; the passages of a cluster see each other in the first {cross:.0%} of the layers only" if cross is not None else "")
+        + ("; they see each other's text only, not the markers" if content else "") + (f"; centred head at {twin}" if twin != 0.15 else "")
         + ("; repeated labels of a family inside a prompt group are separated when it is cheap (Roman Tamrazov's step)" if cheap_distinct else "")
         + (f"; the {second_look:.0%} least certain GLM decisions are taken again with Kimi-K3's likelihoods" if second_look else "")
         + ("; time limits on the later stages" if watchdog else "") + ". Private."))

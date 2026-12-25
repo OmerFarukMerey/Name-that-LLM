@@ -36,6 +36,7 @@ SHOWN = dict(show_p=0.5, show_min=0.15, show_most=4, eval_refs="eval_refs.npz", 
              lr=5e-5, head_lr=1.5e-4, close_lr=3e-5, close_head_lr=1e-4, lr2=1.5e-5, head_lr2=6e-5)
 SESSIONS = {"b": [["mistral", dict(SHOWN, share=1.0)], ["gemma", dict(SHOWN, share=1.25)], ["qwen32", dict(SHOWN, share=1.3)], ["phi4", dict(SHOWN, share=0.7)]],
             # the readers that read 900 (Phi-4, Qwen3-14B) and 500 (Mistral) tokens per second on two T4s, longer each: labelled answers multiply the tokens
+            "on": [["q38d", dict(share=1.0, eval_at=[0.5])], ["phi4", dict(SHOWN, share=0.001)]],
             "fast": [["phi4", dict(SHOWN, share=1.0)], ["q14", dict(SHOWN, share=1.0)], ["mistral", dict(SHOWN, share=1.15)]]}
 # every reader the launcher may be asked for: its checkpoint and its base are attached
 TAGS = ["q38", "q38a", "q38c", "phi4", "q14", "mistral", "qwen32", "olmo", "gemma"]
@@ -116,7 +117,8 @@ def build_code(jobs):
     print("code:", sorted(p.name for p in CODE.iterdir()), (CODE / "stamp.json").read_text())
 
 
-def build_launcher(name, dry):
+def build_launcher(name, dry, earlier=()):
+    """earlier: our own sessions whose output is attached, so that the code may go on from their checkpoints."""
     code = lambda s: {"cell_type": "code", "metadata": {}, "outputs": [], "execution_count": None, "source": s}
     files = {p.name: p.read_text(encoding="utf-8") for p in sorted(CODE.iterdir()) if p.suffix in (".py", ".json") and p.name != "dataset-metadata.json"}
     embed = "import json, os\nos.makedirs('/kaggle/temp/embedded', exist_ok=True)\nfor name, text in json.loads(r'''" + json.dumps(files).replace("'", "\\u0027") \
@@ -135,7 +137,7 @@ def build_launcher(name, dry):
     data, models = sources()
     meta = {"id": f"{OWNER}/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python", "kernel_type": "notebook", "is_private": True,
             "enable_gpu": False, "enable_tpu": not dry, "enable_internet": True, "keywords": [], "dataset_sources": data,
-            "kernel_sources": [B.SOURCE, "omerfarukmerey/ntl-pool-near", "omerfarukmerey/ntl-extra-prep"], "competition_sources": ["name-that-llm"], "model_sources": models}
+            "kernel_sources": [B.SOURCE, "omerfarukmerey/ntl-pool-near", "omerfarukmerey/ntl-extra-prep", *(f"{OWNER}/{k}" for k in earlier)], "competition_sources": ["name-that-llm"], "model_sources": models}
     if not dry:
         meta["machine_shape"] = "TpuV5E8"
     (HERE / name / f"{name}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -189,4 +191,4 @@ if __name__ == "__main__":
         upload(sys.argv[2], sys.argv[3])
     else:
         (HERE / sys.argv[2] / "check").mkdir(parents=True, exist_ok=True)
-        build_launcher(sys.argv[2], "--dry" in sys.argv)
+        build_launcher(sys.argv[2], "--dry" in sys.argv, sys.argv[sys.argv.index("--after") + 1].split(",") if "--after" in sys.argv else ())

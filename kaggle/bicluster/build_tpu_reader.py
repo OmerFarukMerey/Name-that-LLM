@@ -48,6 +48,8 @@ BASES.update({
     "q38a": ("tarunnn123/ntl-run6a-final", "adapter", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, Q38),
     "q38c": ("tarunnn123/ntl-run6a-closest-fold0", "", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, {**Q38, **HELD}),
 })
+# session a's reader trained on: from before its last, official-only stage; other passages are drawn, a smaller step
+BASES["q38d"] = ("kernel:ntl-tpu-a", "q38c/close", "dataset:" + Q38_BASE, "/ntl-base-qwen38-27b-bf16/", 0.60, {**Q38, **HELD, "lr": 4e-5, "head_lr": 1e-4, "seed": 1})
 ADISAK, BARNEY = "adisak/name-that-llm-generated-passages-18-models", "markbarney/ntl-matched-passages-five-models-1k"
 # sources published after the readers' own pool (their v20 pool dates from the first days of December)
 NEW = ["adisak/", "kaanefekeles/", "markbarney/", "coiland1/", "ghazarosbarseghyan91/", "tongyuexiao/", "c0nn1e/", "tadeuhayashida/"]
@@ -80,8 +82,11 @@ shared = dict(pool=find("clean_pool_v1.parquet"), label_check=find("clean_pool_l
               near_file=find("near_prompts.npz"), extra_pool=find("extra_pool.parquet"), stack_rows=find("stack_rows.parquet"))
 runs = []
 for tag, dataset, ckpt, piece, own in JOBS:
+    # "kernel:<name>": a checkpoint of an earlier session of ours
+    places = [os.path.dirname(p) for p in glob.glob(f"/kaggle/input/**/{dataset[7:]}/{ckpt}/meta.json", recursive=True)] if dataset.startswith("kernel:") else \
+        ["/kaggle/input/datasets/" + dataset + "/" + ckpt, "/kaggle/input/" + dataset.split("/")[1] + "/" + ckpt]
     runs.append(dict(own, **shared, tag=tag, out="/kaggle/working/" + tag, base=os.path.dirname(find("config.json", piece)),
-                     ckpt=next(p.rstrip("/") for p in ("/kaggle/input/datasets/" + dataset + "/" + ckpt, "/kaggle/input/" + dataset.split("/")[1] + "/" + ckpt) if os.path.isdir(p))))
+                     ckpt=next(p.rstrip("/") for p in places if os.path.isdir(p))))
     os.makedirs(runs[-1]["out"], exist_ok=True)
     say({k: runs[-1][k] for k in ("tag", "base", "ckpt", "pool", "vault", "fresh_terms")})
 for args in [r for r in runs if r.get("cpu_test") and r.get("hybrid")]:      # the same for the hybrid decoder
@@ -206,7 +211,7 @@ def build(tag, suffix="", **over):
     (out / f"{name}.ipynb").write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding="utf-8")
     meta = {"id": f"omerfarukmerey/{name}", "title": name, "code_file": f"{name}.ipynb", "language": "python",
             "kernel_type": "notebook", "is_private": True, "enable_gpu": False, "enable_tpu": True, "enable_internet": True, "keywords": [],
-            "dataset_sources": sorted({BASES[t][0] for t in tags} | {BASES[t][2][8:] for t in tags if BASES[t][2].startswith("dataset:")}) + ["oporstone/ntl-clean-pool-v1", ADISAK, BARNEY, "jamesweatherhead/name-that-llm-18-model-verified-corpus", "kirderf/ntl-proxy-gens"],
+            "dataset_sources": sorted({BASES[t][0] for t in tags if not BASES[t][0].startswith("kernel:")} | {BASES[t][2][8:] for t in tags if BASES[t][2].startswith("dataset:")}) + ["oporstone/ntl-clean-pool-v1", ADISAK, BARNEY, "jamesweatherhead/name-that-llm-18-model-verified-corpus", "kirderf/ntl-proxy-gens"],
             "kernel_sources": [SOURCE, "omerfarukmerey/ntl-pool-near", "omerfarukmerey/ntl-extra-prep"], "competition_sources": ["name-that-llm"], "model_sources": [BASES[t][2] for t in tags if not BASES[t][2].startswith("dataset:")], "machine_shape": "TpuV5E8"}
     if over.get("cpu_test"):
         meta.update(enable_tpu=False)
